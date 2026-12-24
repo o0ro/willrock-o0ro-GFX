@@ -1,0 +1,4 @@
+# build output and release files (DLLs go into GitHub releases, not into the repo)
+build/
+release/
+*.dll
