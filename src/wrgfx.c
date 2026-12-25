@@ -1,5 +1,15 @@
 /*
  * Will Rock Graphics Mod (wrgfx) - dsound.dll proxy
+ * v0.33: screenshots as PNG in <game>\screenshots: F9 = as on screen (menu, info line and trainer display included),
+ *        Shift+F9 = game picture only; also on the settings page. Saved in an own thread with Windows GDI+
+ * v0.32: F6 menu and info line in English or German: line "Language" on the settings page or key L in the open menu,
+ *        saved as Language=en|de (default en). German texts without umlauts (the overlay font is ASCII), like the trainer
+ * v0.31: F6 menu rebuilt like the trainer's F5 menu: fixed-size panel in the middle, categories on the left (field of
+ *        view, display, HUD, subtitles, game menus, settings), columns name / value / key, help line for every entry.
+ *        Keyboard: arrows, Enter, Page Up/Down = category, Del = default, Esc = close (hidden from the game while the
+ *        menu is open). Menu size selectable (MenuSize), menu font smoothed. New in the menu: monitor, resolution,
+ *        borderless window, Hor+ (used from the next start). The info line switch is saved now. FOV steps and shown
+ *        "auto" values no longer depend on the current camera (pause menu, weapon zoom)
  * v0.30: game menus: texts, 2D images and cursor are scaled with the menu FOV like the 3D panels, so buttons and
  *        click areas sit on their panels again (loading/splash/comics screens unchanged)
  * v0.29: overlay font: atlas cells 20 px high instead of 16 (dashes above letters, g/p/y cut off at the bottom)
@@ -59,6 +69,7 @@
  */
 typedef unsigned int   u32;
 typedef unsigned char  u8;
+typedef unsigned short u16;
 typedef int            BOOL;
 typedef long           HRESULT;
 typedef void*          HANDLE;
@@ -90,6 +101,11 @@ IMP void*  WINAPI GetModuleHandleA(const char*);
 IMP BOOL   WINAPI QueryPerformanceCounter(void*);
 IMP BOOL   WINAPI QueryPerformanceFrequency(void*);
 IMP void   WINAPI Sleep(u32);
+IMP void*  WINAPI VirtualAlloc(void*, u32, u32, u32);
+IMP BOOL   WINAPI VirtualFree(void*, u32, u32);
+IMP HANDLE WINAPI CreateThread(void*, u32, void*, void*, u32, u32*);
+IMP void   WINAPI GetLocalTime(void*);
+IMP int    WINAPI MultiByteToWideChar(u32, u32, const char*, int, u16*, int);
 /* ---- user32 ---- */
 IMP BOOL   WINAPI EnumDisplayMonitors(void*, void*, void*, u32);
 IMP BOOL   WINAPI GetMonitorInfoA(void*, void*);
@@ -104,12 +120,13 @@ IMP BOOL   WINAPI TextOutA(void*, int, int, const char*, int);
 IMP void*  WINAPI CreateFontA(int,int,int,int,int,u32,u32,u32,u32,u32,u32,u32,u32,const char*);
 IMP void*  WINAPI SelectObject(void*, void*);
 IMP BOOL   WINAPI GetTextExtentPoint32A(void*, const char*, int, int*);
+IMP BOOL   WINAPI DeleteObject(void*);
 
 void* memset(void* d, int c, u32 n) { u8* p = d; while (n--) *p++ = (u8)c; return d; }
 void* memcpy(void* d, const void* s, u32 n) { u8* p = d; const u8* q = s; while (n--) *p++ = *q++; return d; }
 int _fltused = 0;
 
-#define VERSION "0.30"
+#define VERSION "0.33"
 
 /* ================================================================ */
 /* Game addresses (WillRock.exe, build 2003-07-30, ImageBase 0x400000) */
@@ -168,6 +185,11 @@ static void s_flt1(char* d, float f) {     /* one decimal */
     s_dec(d, (int)i); while (*d) d++;
     *d++ = '.'; *d++ = (char)('0' + fr); *d = 0;
 }
+static void s_flt2(char* d, float f) {     /* two decimals, not negative */
+    int v = (int)(f * 100.0f + 0.5f);
+    s_dec(d, v / 100); while (*d) d++;
+    *d++ = '.'; *d++ = (char)('0' + v / 10 % 10); *d++ = (char)('0' + v % 10); *d = 0;
+}
 static int parseInt(const char* s, const char** end) {
     int v = 0;
     while (*s == ' ') s++;
@@ -210,7 +232,6 @@ static int menuFovOn(void) { return g_fovMH > 1.0f || g_fovMV > 1.0f; }
 /* health, armor, ammo, money (constant name strings), power-up slots powerup01..03 (name built with "powerup%02i") */
 static const u32  g_hudNameAddr[NHUD] = { 0x00631334u, 0x00631328u, 0x00631310u, 0x0063131Cu, 0, 0, 0, 0x00631340u };
 static const char* g_hudName[NHUD]    = { "health_bar", "armor_bar", "ammo_bar", "money_bar", "powerup01", "powerup02", "powerup03", "boss_bar" };
-static const char* g_hudLabel[NHUD]   = { "Health", "Armor", "Ammo", "Gold", "Power-up 1", "Power-up 2", "Power-up 3", "Boss bar" };
 static const char* g_hudKey[NHUD]     = { "HUDHealth", "HUDArmor", "HUDAmmo", "HUDGold", "HUDPowerUp1", "HUDPowerUp2", "HUDPowerUp3", "HUDBoss" };
 static float g_hudScale[NHUD] = { 1, 1, 1, 1, 1, 1, 1, 1 };
 static float g_fpsLim;                    /* FPS limit, 0 = off (taken over from the trainer, v2.9 has none) */
@@ -225,7 +246,7 @@ static float g_hudAll = 1.0f;
 static int   g_hudLayout;                 /* 0 classic, 1 bottom left, 2 bottom centre, 3 bottom left + right */
 static float g_hudMarginX, g_hudMarginY;      /* extra distance from the screen edges (virtual 1024x768 units) */
 static int   g_fovLink;                   /* 1: H and V sliders move together (ratio kept) */
-static const char* g_layoutName[4] = { "Classic", "Bottom left", "Bottom center", "Bottom L+R" };
+static const char* const g_layoutName[2][4] = { { "Classic", "Bottom left", "Bottom center", "Bottom L+R" }, { "Klassisch", "Unten links", "Unten Mitte", "Unten L+R" } };
 static int  g_fovHooked, g_ovRefresh;
 static int  g_resW, g_resH;               /* override (0 = keep willrock.ini) */
 static int  g_gameW, g_gameH;             /* resolution the game renders in */
@@ -233,6 +254,14 @@ static int  g_renW, g_renH;               /* RenderResolution override (0 = auto
 static int  g_winW, g_winH;               /* borderless window size (monitor) */
 static int  g_rtMax = 2048;                /* widest D3D7 render target: 2048 (d3dim700 limit) or 16384 after the patch */
 static int  g_monSel;                      /* 0 = auto */
+/* v0.31: window settings as they are in wrgfx.ini now (menu page "Display"); the values above/below stay those of the start */
+static int  g_nextMon, g_nextRes, g_nextBorder, g_nextHorPlus, g_resMode;     /* resolution: 0 auto, 1 willrock.ini, 2 g_resIni */
+static char g_resIni[24];                  /* own resolution from wrgfx.ini, e.g. 2560x1440 */
+static const int g_menuSizes[] = { 0, 80, 100, 125, 150, 175, 200 };      /* percent, 0 = auto */
+#define NMENUSIZE 7
+static int  g_menuSize, g_menuPct = 100;   /* index into g_menuSizes / size really used */
+static int  g_lang;                        /* menu + info line: 0 English, 1 German */
+#define TR(de, en) (g_lang ? (de) : (en))
 static char g_monDev[40];                 /* e.g. \\.\DISPLAY2 from VIDEO_Drv */
 static char g_drvIni[200], g_drvOverride[200];   /* VIDEO_Drv as in willrock.ini / adapter of the chosen monitor */
 typedef struct { int l, t, r, b, primary; char dev[32]; } Mon;
@@ -267,7 +296,11 @@ static const char g_defIni[] =
     "FOVV=auto\r\n"
     "; MenuFOV / MenuFOVV: separate field of view in the main/pause menu, game = same as in game\r\n"
     "MenuFOV=game\r\n"
-    "MenuFOVV=auto\r\n";
+    "MenuFOVV=auto\r\n"
+    "; MenuSize: size of the F6 menu in percent (80, 100, 125, 150, 175, 200), auto = by screen size\r\n"
+    "MenuSize=auto\r\n"
+    "; Language: language of the F6 menu and the info line, en or de (in the menu: key L)\r\n"
+    "Language=en\r\n";
 
 static char g_iniPath[300], g_gameIni[300];
 
@@ -345,6 +378,8 @@ static void readSettings(void) {
     if (s_ieq(v, "off") || s_ieq(v, "0")) g_resW = g_resH = 0;
     else if (s_ieq(v, "auto")) g_resW = g_resH = -1;
     else { g_resW = parseInt(v, &e); g_resH = (*e == 'x' || *e == 'X') ? parseInt(e + 1, NULL) : 0; if (g_resW < 320 || g_resH < 200) g_resW = g_resH = 0; }
+    g_resMode = g_resW < 0 ? 0 : g_resW == 0 ? 1 : 2;
+    if (g_resMode == 2) { char n[16]; s_dec(g_resIni, g_resW); s_cat(g_resIni, "x"); s_dec(n, g_resH); s_cat(g_resIni, n); }
     GetPrivateProfileStringA("Graphics", "RenderResolution", "auto", v, sizeof(v), g_iniPath);
     if (s_ieq(v, "auto") || !v[0]) g_renW = g_renH = 0;
     else { g_renW = parseInt(v, &e); g_renH = (*e == 'x' || *e == 'X') ? parseInt(e + 1, NULL) : 0; if (g_renW < 320 || g_renH < 200) g_renW = g_renH = 0; }
@@ -389,6 +424,10 @@ static void readSettings(void) {
     g_fovV = (v[0] >= '1' && v[0] <= '9') ? (float)parseInt(v, NULL) : 0.0f;
     if (g_fovV != 0.0f && (g_fovV < 30.0f || g_fovV > 130.0f)) g_fovV = 0.0f;
     GetPrivateProfileStringA("Graphics", "Monitor", "auto", v, sizeof(v), g_iniPath); g_monSel = (v[0] >= '1' && v[0] <= '9') ? parseInt(v, NULL) : s_ieq(v, "game") ? -1 : 0;
+    g_nextMon = g_monSel; g_nextRes = g_resMode; g_nextBorder = g_borderless; g_nextHorPlus = g_horplus;
+    GetPrivateProfileStringA("Graphics", "MenuSize", "auto", v, sizeof(v), g_iniPath);
+    { int k, z = parseInt(v, NULL); for (k = 1; k < NMENUSIZE; k++) if (g_menuSizes[k] == z) g_menuSize = k; }
+    GetPrivateProfileStringA("Graphics", "Language", "en", v, sizeof(v), g_iniPath); g_lang = lc(v[0]) == 'd';
     /* graphics adapter chosen in the game's settings: "... (\\.\DISPLAY2); Direct3D T&L HAL" */
     GetPrivateProfileStringA("Video", "VIDEO_Drv", "", g_drvIni, sizeof(g_drvIni), g_gameIni);
     g_monDev[0] = 0;
@@ -1199,6 +1238,14 @@ static void hudSaveLayout(void) {
     s_dec(v, (int)g_hudMarginY); WritePrivateProfileStringA("Graphics", "HUDMarginY", v, g_iniPath);
     s_flt(v, g_hudAll); WritePrivateProfileStringA("Graphics", "HUDAll", v, g_iniPath);
 }
+static void langToggle(void) {
+    g_lang ^= 1; g_ovRefresh = 1;
+    WritePrivateProfileStringA("Graphics", "Language", g_lang ? "de" : "en", g_iniPath);
+}
+static void infoToggle(void) {
+    g_vram ^= 1;
+    WritePrivateProfileStringA("Graphics", "InfoLine", g_vram ? "1" : "0", g_iniPath);
+}
 static void txtSave(void) {
     char v[16];
     s_flt(v, g_txtSub);  WritePrivateProfileStringA("Graphics", "TextSubtitles", v, g_iniPath);
@@ -1220,12 +1267,15 @@ static void txtSave(void) {
 typedef struct { float x, y, z, rhw; u32 c; } Vtx;
 typedef struct { float x, y, z, rhw; u32 c; float u, v; } TVtx;
 #define MAXBV 1536
-#define MAXQV 12000
+#define MAXQV 18000
 static Vtx  g_bv[MAXBV]; static int g_nbv;     /* panels, slider bars (triangle list) */
 static TVtx g_qv[MAXQV]; static int g_nqv;     /* text quads */
 static Vtx  g_cv[64];    static int g_ncv;     /* mouse cursor */
 static void* g_fontTex; static void* g_fontDD; static int g_fontFail;
-static int   g_cw = 8;                          /* character cell width in px */
+static int   g_cw = 8, g_cwBig = 9, g_bigText;   /* character cell width in px (info line / menu font); g_bigText: qText uses the menu font */
+static int   g_bigPx, g_bigWant = 17, g_bigCell = 21;
+static void* g_fontBig;
+static char  g_info1[128], g_info2[128];        /* info line; g_info1 is also the status line of the menu */
 static int   g_surfW = 1920, g_surfH = 1080;
 
 typedef HRESULT (WINAPI *PFN_Lock)(void*, void*, void*, u32, void*);
@@ -1240,6 +1290,123 @@ typedef HRESULT (WINAPI *PFN_GetTSS)(void*, u32, u32, u32*);
 typedef HRESULT (WINAPI *PFN_SetTSS)(void*, u32, u32, u32);
 typedef HRESULT (WINAPI *PFN_GetSurfDesc)(void*, void*);
 typedef HRESULT (WINAPI *PFN_IsLost)(void*);
+
+/* ---------------- screenshots (v0.33) ----------------
+   The back buffer is copied on the game's thread (h_BltFast), PNG packing runs in an own thread so the game does not stop.
+   g_shotReq: 1 = as on screen (copied after the trainer has drawn too), 2 = game picture only (copied before any overlay) */
+static int   g_shotReq, g_shotW, g_shotH, g_shotRc;
+static volatile int g_shotState;          /* 0 idle, 1 saving, 2 saved, 3 failed */
+static u8*   g_shotBuf;
+static char  g_shotDir[300], g_shotName[48], g_note[96];
+static u16   g_shotPathW[360];
+static u32   g_noteT;
+static int   g_noteBad;
+static int noteOn(void) { return g_note[0] && GetTickCount() - g_noteT < 4000 && g_shotReq != 1; }     /* never part of a screenshot */
+static void shotNote(int ok, int code) {
+    char t[420], n[16];
+    s_cpy(t, ok ? "Screenshot saved: " : "Screenshot failed, code "); s_dec(n, code); s_cat(t, ok ? g_shotDir : n);
+    if (ok) { s_cat(t, "\\"); s_cat(t, g_shotName); }
+    logS(t);
+    s_cpy(g_note, ok ? TR("Gespeichert: screenshots\\", "Saved: screenshots\\") : TR("Screenshot fehlgeschlagen, siehe wrgfx_log.txt", "Screenshot failed, see wrgfx_log.txt"));
+    if (ok) s_cat(g_note, g_shotName);
+    g_noteBad = !ok; g_noteT = GetTickCount();
+}
+static u32 WINAPI shotThread(void* arg) {
+    typedef int (WINAPI *PFN_Start)(u32*, u32*, void*);
+    typedef void (WINAPI *PFN_Stop)(u32);
+    typedef int (WINAPI *PFN_FromScan)(int, int, int, int, u8*, void**);
+    typedef int (WINAPI *PFN_Save)(void*, const u16*, const u32*, void*);
+    typedef int (WINAPI *PFN_Dispose)(void*);
+    static const u32 png[4] = { 0x557CF406, 0x11D31A04, 0x0000739A, 0x2EF31EF8 };      /* encoder {557CF406-1A04-11D3-9A73-0000F81EF32E} */
+    void *lib = LoadLibraryA("gdiplus.dll"), *bmp = NULL;
+    PFN_Start    start = lib ? (PFN_Start)GetProcAddress(lib, "GdiplusStartup") : NULL;
+    PFN_Stop     stop  = lib ? (PFN_Stop)GetProcAddress(lib, "GdiplusShutdown") : NULL;
+    PFN_FromScan from  = lib ? (PFN_FromScan)GetProcAddress(lib, "GdipCreateBitmapFromScan0") : NULL;
+    PFN_Save     save  = lib ? (PFN_Save)GetProcAddress(lib, "GdipSaveImageToFile") : NULL;
+    PFN_Dispose  disp  = lib ? (PFN_Dispose)GetProcAddress(lib, "GdipDisposeImage") : NULL;
+    u32 tok = 0, in[4] = { 1, 0, 0, 0 };
+    int x, y, w = g_shotW, h = g_shotH, st = (w * 3 + 3) & ~3, rc = 100;
+    (void)arg;
+    for (y = 0; y < h; y++) {                              /* 32 -> 24 bit in place, the alpha byte is not picture data */
+        const u8* s = g_shotBuf + y * w * 4; u8* o = g_shotBuf + y * st;
+        for (x = 0; x < w; x++, s += 4, o += 3) { u8 b = s[0], g = s[1], r = s[2]; o[0] = b; o[1] = g; o[2] = r; }
+    }
+    if (start && stop && from && save && disp && (rc = start(&tok, in, NULL)) == 0) {
+        rc = from(w, h, st, 0x00021808 /*24bppRGB*/, g_shotBuf, &bmp);
+        if (!rc) { rc = save(bmp, g_shotPathW, png, NULL); disp(bmp); }
+        stop(tok);
+    }
+    VirtualFree(g_shotBuf, 0, 0x8000);
+    g_shotRc = rc; g_shotState = rc ? 3 : 2;
+    return 0;
+}
+static u32 chan8(u32 v, u32 mask) {        /* one colour channel of a 16 bit pixel as 0..255 */
+    if (!mask) return 0;
+    v &= mask;
+    while (!(mask & 1)) { mask >>= 1; v >>= 1; }
+    return v * 255 / mask;
+}
+static void shotPath(void) {               /* <game>\screenshots\willrock_<date>_<time>[_n].png */
+    char p[360], n[16];
+    u16 st[8];
+    int i, k;
+    if (!g_shotDir[0]) {
+        GetModuleFileNameA(NULL, g_shotDir, 260);
+        for (k = 0; k < 2; k++) {          /* off with "WillRock.exe", then with "bin" */
+            for (i = s_len(g_shotDir); i > 0 && g_shotDir[i] != '\\'; i--) {}
+            if (k == 0 || s_ieq(g_shotDir + i, "\\bin")) g_shotDir[i] = 0;
+        }
+        s_cat(g_shotDir, "\\screenshots");
+    }
+    CreateDirectoryA(g_shotDir, NULL);
+    GetLocalTime(st);
+    s_cpy(g_shotName, "willrock_"); s_dec(n, st[0]); s_cat(g_shotName, n);
+    for (i = 1; i < 7; i++) {
+        if (i == 2) continue;              /* day of the week */
+        s_cat(g_shotName, i == 4 ? "_" : i < 4 ? "-" : "");
+        n[0] = (char)('0' + st[i] / 10); n[1] = (char)('0' + st[i] % 10); n[2] = 0; s_cat(g_shotName, n);
+    }
+    k = s_len(g_shotName);
+    for (i = 1; i < 100; i++) {
+        g_shotName[k] = 0;
+        if (i > 1) { s_dec(n, i); s_cat(g_shotName, "_"); s_cat(g_shotName, n); }
+        s_cat(g_shotName, ".png");
+        s_cpy(p, g_shotDir); s_cat(p, "\\"); s_cat(p, g_shotName);
+        if (GetFileAttributesA(p) == 0xFFFFFFFFu) break;
+    }
+    MultiByteToWideChar(0, 0, p, -1, g_shotPathW, 360);
+}
+static void shotTake(void* surf) {
+    u32 d[31], x, y, w, h, *o;
+    void** vt = *(void***)surf;
+    int hr;
+    HANDLE th;
+    if (g_shotState) return;               /* still saving the last one: taken as soon as that is done */
+    g_shotReq = 0;
+    memset(d, 0, sizeof(d)); d[0] = 124;
+    hr = ((PFN_Lock)vt[25])(surf, NULL, d, 0x11 /*WAIT|READONLY*/, NULL);
+    if (hr) { shotNote(0, hr); return; }
+    h = d[2]; w = d[3];
+    o = w && h && ((d[21] == 32 && d[22] == 0xFF0000 && d[24] == 0xFF) || d[21] == 16) ? VirtualAlloc(NULL, w * h * 4, 0x3000, 4) : NULL;
+    if (o) for (y = 0; y < h; y++) {
+        const u8* s = (const u8*)d[9] + y * d[4];
+        if (d[21] == 32) { void* di = o + y * w; u32 n = w; __asm__ volatile("cld; rep movsl" : "+S"(s), "+D"(di), "+c"(n) : : "memory", "cc"); }
+        else for (x = 0; x < w; x++) { u32 v = ((const u16*)s)[x]; o[y * w + x] = chan8(v, d[22]) << 16 | chan8(v, d[23]) << 8 | chan8(v, d[24]); }
+    }
+    ((PFN_Unlock)vt[32])(surf, NULL);
+    if (!o) { shotNote(0, 101); return; }
+    g_shotBuf = (u8*)o; g_shotW = (int)w; g_shotH = (int)h;
+    shotPath();
+    g_shotState = 1;
+    th = CreateThread(NULL, 0, (void*)shotThread, NULL, 0, NULL);
+    if (th) { CloseHandle(th); return; }
+    VirtualFree(o, 0, 0x8000); g_shotState = 0; shotNote(0, 102);
+}
+static void shotTick(void) {               /* result of the thread: log + message on the game's thread */
+    if (g_shotState < 2) return;
+    shotNote(g_shotState == 2, g_shotRc);
+    g_shotState = 0;
+}
 
 static void* gameDevice(void) {
     u8* r;
@@ -1260,40 +1427,83 @@ static void* makeSysSurface(int w, int h) {
     return s;
 }
 
-/* font atlas: 16x6 cells of 16xFONT_CH px, ASCII 32..127, white with alpha. The font is 18 px high: with 16 px cells
- * (up to v0.28) g/p/y/_ were cut off and showed up as dashes above the letters of the next atlas row */
-#define FONT_CH 20                                       /* 6 * 20 = 120, fits the 256x128 texture */
+/* menu size (like the trainer): font height in px, always small enough for the whole panel */
+#define MENU_COLS 94           /* text columns of the panel */
+#define MENU_BODY 24           /* lines of the page area */
+#define MENU_ROWS (MENU_BODY + 4)      /* + title, status, help, keys */
+static int menuPx(void) {
+    int pct = g_menuSizes[g_menuSize], px;
+    if (!pct) {
+        pct = g_surfW * 9 / 16 < g_surfH ? g_surfW * 9 / 16 : g_surfH;
+        pct /= 10;
+        if (pct < 100) pct = 100;
+        if (pct > 200) pct = 200;
+    }
+    px = (17 * pct + 50) / 100;
+    while (px > 8 && (MENU_ROWS * (px + px / 8) + px + 2 * (px * 2 / 3) > g_surfH || MENU_COLS * px * 56 / 100 + 2 * (px * 2 / 3) > g_surfW)) px--;
+    g_menuPct = (px * 100 + 8) / 17;
+    return px;
+}
+
+/* font atlas 1024x512, ASCII 32..127, white with alpha: normal font (info line) 16x6 cells of 20x20 px at (0,0),
+ * menu font (g_bigPx high, smoothed) 16x6 cells of g_bigCell px at (0,128). The 15 px font is 18 px high: with 16 px
+ * cells (up to v0.28) g/p/y/_ were cut off and showed up as dashes above the letters of the next atlas row */
+#define ATLAS_W 1024
+#define ATLAS_H 512
+#define SMALL_CELL 20
+static void atlasText(void* dc) {
+    int i, sz[2];
+    char ch[2];
+    void* old;
+    if (!g_vramFont) g_vramFont = CreateFontA(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 3, 0x31, "Consolas");
+    if (g_fontBig && g_bigPx != g_bigWant) { DeleteObject(g_fontBig); g_fontBig = NULL; }
+    g_bigPx = g_bigWant; g_bigCell = g_bigPx * 6 / 5 + 1;                    /* up to 34 px: 41 px cells */
+    if (!g_fontBig) g_fontBig = CreateFontA(-g_bigPx, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 4 /*ANTIALIASED*/, 0x31, "Consolas");
+    old = SelectObject(dc, g_vramFont);
+    SetBkMode(dc, 1);
+    SetTextColor(dc, 0x00FFFFFF);
+    sz[0] = sz[1] = 0;
+    GetTextExtentPoint32A(dc, "M", 1, sz);
+    if (sz[0] >= 4 && sz[0] <= 16) g_cw = sz[0];
+    ch[1] = 0;
+    for (i = 32; i < 128; i++) { ch[0] = (char)i; TextOutA(dc, ((i - 32) % 16) * SMALL_CELL, ((i - 32) / 16) * SMALL_CELL, ch, 1); }
+    if (g_fontBig) {
+        SelectObject(dc, g_fontBig);
+        sz[0] = sz[1] = 0;
+        GetTextExtentPoint32A(dc, "M", 1, sz);
+        if (sz[0] >= 4 && sz[0] <= g_bigCell) g_cwBig = sz[0];
+        for (i = 32; i < 128; i++) { ch[0] = (char)i; TextOutA(dc, ((i - 32) % 16) * g_bigCell, 128 + ((i - 32) / 16) * g_bigCell, ch, 1); }
+    }
+    SelectObject(dc, old);
+}
 static void buildFont(void) {
     void* tmp; void* dc = NULL; u32 d[31], t[31], fx[25], r[4];
     int i, x, y, bpp, pitch, tpitch, tbpp;
     u8* src; u8* dst;
-    if (g_fontTex && g_fontDD == g_dd && ((PFN_IsLost)(*(void***)g_fontTex)[24])(g_fontTex) != 0) {
+    if (g_fontTex && g_fontDD == g_dd && (g_bigPx != g_bigWant || ((PFN_IsLost)(*(void***)g_fontTex)[24])(g_fontTex) != 0)) {
         ((PFN_Rel)(*(void***)g_fontTex)[2])(g_fontTex);       /* same DirectDraw object: safe to release */
         g_fontTex = NULL;
     }
     if (g_fontFail || (g_fontTex && g_fontDD == g_dd) || !g_dd) return;
     g_fontTex = NULL;                                     /* older DirectDraw object: never touch it */
-    if (!g_vramFont) g_vramFont = CreateFontA(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 3, 0x31, "Consolas");
-    tmp = makeSysSurface(256, 128);
+    tmp = makeSysSurface(ATLAS_W, ATLAS_H);
     if (!tmp) { g_fontFail = 1; logS("Overlay: could not create the font surface"); return; }
     memset(fx, 0, sizeof(fx)); fx[0] = 100; fx[20] = 0;
-    r[0] = 0; r[1] = 0; r[2] = 256; r[3] = 128;
+    r[0] = 0; r[1] = 0; r[2] = ATLAS_W; r[3] = ATLAS_H;
     o_Blt(tmp, (int*)r, NULL, NULL, 0x400 | 0x1000000, fx);
     if (((PFN_GetDC)(*(void***)tmp)[17])(tmp, &dc) == 0 && dc) {
-        char ch[2]; int sz[2] = { 0, 0 };
-        SelectObject(dc, g_vramFont);
-        SetBkMode(dc, 1);
-        SetTextColor(dc, 0x00FFFFFF);
-        GetTextExtentPoint32A(dc, "M", 1, sz);
-        if (sz[0] >= 4 && sz[0] <= 16) g_cw = sz[0];
-        ch[1] = 0;
-        for (i = 32; i < 128; i++) { ch[0] = (char)i; TextOutA(dc, ((i - 32) % 16) * 16, ((i - 32) / 16) * FONT_CH, ch, 1); }
+        atlasText(dc);
         ((PFN_ReleaseDC)(*(void***)tmp)[26])(tmp, dc);
+    } else {                                              /* no text yet: try again next frame, give up after a while */
+        static int tries;
+        ((PFN_Rel)(*(void***)tmp)[2])(tmp);
+        if (++tries > 20) { g_fontFail = 1; logS("Overlay: no device context for the font surface"); }
+        return;
     }
     for (i = 0; i < 2 && !g_fontTex; i++) {
         memset(t, 0, sizeof(t));
         t[0] = 124; t[1] = 0x1 | 0x2 | 0x4 | 0x1000;      /* CAPS|HEIGHT|WIDTH|PIXELFORMAT */
-        t[2] = 128; t[3] = 256;
+        t[2] = ATLAS_H; t[3] = ATLAS_W;
         t[18] = 32; t[19] = 0x40 | 0x1;                    /* DDPF_RGB | DDPF_ALPHAPIXELS */
         if (i == 0) { t[21] = 32; t[22] = 0xFF0000; t[23] = 0xFF00; t[24] = 0xFF; t[25] = 0xFF000000; }
         else        { t[21] = 16; t[22] = 0x0F00;   t[23] = 0x00F0; t[24] = 0x0F; t[25] = 0xF000; }
@@ -1307,11 +1517,11 @@ static void buildFont(void) {
         if (((PFN_Lock)(*(void***)g_fontTex)[25])(g_fontTex, NULL, t, 0x1, NULL) == 0) {
             src = (u8*)d[9]; pitch = (int)d[4]; bpp = (int)d[21] / 8;
             dst = (u8*)t[9]; tpitch = (int)t[4]; tbpp = (int)t[21] / 8;
-            for (y = 0; y < 128; y++) for (x = 0; x < 256; x++) {
+            for (y = 0; y < ATLAS_H; y++) for (x = 0; x < ATLAS_W; x++) {     /* white text: any channel = coverage */
                 u8* sp = src + y * pitch + x * bpp;
-                int on = (bpp == 4) ? ((*(u32*)sp & 0xFFFFFF) != 0) : (bpp == 2) ? (*(unsigned short*)sp != 0) : (sp[0] | sp[1] | sp[2]) != 0;
-                if (tbpp == 4) *(u32*)(dst + y * tpitch + x * 4) = on ? 0xFFFFFFFF : 0x00FFFFFF;
-                else *(unsigned short*)(dst + y * tpitch + x * 2) = on ? 0xFFFF : 0x0FFF;
+                u32 a = bpp == 2 ? (u32)(*(unsigned short*)sp & 0x1F) * 255 / 31 : sp[0];
+                if (tbpp == 4) *(u32*)(dst + y * tpitch + x * 4) = a << 24 | 0x00FFFFFF;
+                else *(unsigned short*)(dst + y * tpitch + x * 2) = (unsigned short)((a >> 4) << 12 | 0x0FFF);
             }
             ((PFN_Unlock)(*(void***)g_fontTex)[32])(g_fontTex, NULL);
         }
@@ -1324,14 +1534,15 @@ static void buildFont(void) {
 
 static u32 bgr2argb(u32 bgr) { return 0xFF000000 | ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF); }
 static void qText(float x, float y, const char* str, u32 c) {
-    for (; *str && g_nqv + 6 <= MAXQV; str++, x += (float)g_cw) {
+    int cs = g_bigText ? g_bigCell : SMALL_CELL, cw = g_bigText ? g_cwBig : g_cw, oy = g_bigText ? 128 : 0;
+    for (; *str && g_nqv + 6 <= MAXQV; str++, x += (float)cw) {
         int ch = (u8)*str, col, row, k;
-        float u0, v0, u1, v1, x0 = x - 0.5f, y0 = y - 0.5f, x1 = x0 + (float)g_cw, y1 = y0 + FONT_CH;
+        float u0, v0, u1, v1, x0 = x - 0.5f, y0 = y - 0.5f, x1 = x0 + (float)cw, y1 = y0 + (float)cs;
         TVtx* q = &g_qv[g_nqv];
         if (ch < 33 || ch > 127) continue;
         col = (ch - 32) % 16; row = (ch - 32) / 16;
-        u0 = (float)(col * 16) / 256.0f; u1 = (float)(col * 16 + g_cw) / 256.0f;
-        v0 = (float)(row * FONT_CH) / 128.0f; v1 = (float)(row * FONT_CH + FONT_CH) / 128.0f;
+        u0 = (float)(col * cs) / (float)ATLAS_W; u1 = (float)(col * cs + cw) / (float)ATLAS_W;
+        v0 = (float)(oy + row * cs) / (float)ATLAS_H; v1 = (float)(oy + row * cs + cs) / (float)ATLAS_H;
         q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0;
         q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0;
         q[2].x = x0; q[2].y = y1; q[2].u = u0; q[2].v = v1;
@@ -1430,33 +1641,43 @@ static void fovApply(void) {
 }
 
 /* H-FOV / V-FOV steps; "both": H by dh, V keeps its ratio to H (same zoom in both directions) */
+static float horPlus(float fov43, float aspect);
+static float vFromH(float h, float r) { return 2.0f * f_atan(r * f_tan(h * 0.5f * DEG2RAD)) / DEG2RAD; }
+static float hFromV(float v, float r) { return 2.0f * f_atan(f_tan(v * 0.5f * DEG2RAD) / r) / DEG2RAD; }
+/* v0.31: real FOV the given settings (0 = auto) lead to, without weapon zoom. Same rules as h_SetFov; the current
+   camera is not asked, because in the main/pause menu it is the menu camera with its own FOV */
+static float camAspect(void) { float a = *(float*)ADDR_CAM_ASPECT; return a > 0.15f && a < 1.5f ? a : 0.75f; }
+static void fovOf(float eh, float ev, float* h, float* v) {
+    float a = camAspect();
+    *h = eh > 1.0f ? eh : a < 0.749f ? horPlus(75.0f, a) : 75.0f;
+    *v = ev > 1.0f ? ev : vFromH(*h, a);
+}
 /* "Link" off: H and V are independent. V = auto would follow H (undistorted), so before H is changed
    the current V is frozen as an explicit value. */
 static void fovFreezeV(void) {
     float h, v;
     if (g_fovLink || g_fovV > 1.0f) return;
-    if (camFov(&h, &v)) g_fovV = (float)(int)(v + 0.5f);
+    fovOf(g_fovH, 0, &h, &v);
+    g_fovV = (float)(int)(v + 0.5f);
 }
 static void fovStepH(float dh) {
-    float h = g_fovH, v;
-    if (h < 1.0f) { h = 108.0f; camFov(&h, &v); h = (float)(int)(h + 0.5f); }
-    h += dh;
+    float h, v;
+    fovOf(g_fovH, g_fovV, &h, &v);
+    h = (float)(int)(h + 0.5f) + dh;
     if (h < 60.0f) h = 60.0f;
     if (h > 150.0f) h = 150.0f;
     g_fovH = h;
 }
 static void fovStepV(float dv) {
-    float h, v = g_fovV;
-    if (v < 1.0f) { v = 60.0f; camFov(&h, &v); v = (float)(int)(v + 0.5f); }
-    v += dv;
+    float h, v;
+    fovOf(g_fovH, g_fovV, &h, &v);
+    v = (float)(int)(v + 0.5f) + dv;
     if (v < 30.0f) v = 30.0f;
     if (v > 130.0f) v = 130.0f;
     g_fovV = v;
 }
 /* set H (and with an explicit V the V that keeps ratio r = tan(V/2)/tan(H/2)), both kept inside their
    slider ranges (H 60-150, V 30-130): if V would leave its range, H stops where V hits the limit */
-static float vFromH(float h, float r) { return 2.0f * f_atan(r * f_tan(h * 0.5f * DEG2RAD)) / DEG2RAD; }
-static float hFromV(float v, float r) { return 2.0f * f_atan(f_tan(v * 0.5f * DEG2RAD) / r) / DEG2RAD; }
 static void fovSetPair(float h, float r, int withV) {
     if (h < 60.0f) h = 60.0f;
     if (h > 150.0f) h = 150.0f;
@@ -1470,19 +1691,16 @@ static void fovSetPair(float h, float r, int withV) {
     g_fovH = h;
 }
 static float fovRatio(void) {                              /* current tan(V/2)/tan(H/2) */
-    float h = 108.0f, v = 60.0f;
-    camFov(&h, &v);
-    if (g_fovH > 1.0f) h = g_fovH;
-    if (g_fovV > 1.0f) v = g_fovV;
+    float h, v;
+    fovOf(g_fovH, g_fovV, &h, &v);
     return f_tan(v * 0.5f * DEG2RAD) / f_tan(h * 0.5f * DEG2RAD);
 }
 static void fovStepBoth(float dh) {
-    float h = 108.0f, v = 60.0f;
-    camFov(&h, &v);
-    if (g_fovH > 1.0f) h = g_fovH;
+    float h, v;
+    fovOf(g_fovH, g_fovV, &h, &v);
     fovSetPair((float)(int)(h + 0.5f) + dh, fovRatio(), g_fovV > 1.0f);   /* V = auto follows H by itself */
 }
-/* ---------------- DirectInput mouse (only for the F6 menu) ----------------
+/* ---------------- DirectInput mouse + menu keys (only while the F6 menu is open) ----------------
    Patched once at the first present, from our own DirectInput object: the device vtable is shared
    with the game's devices. If the trainer hooked it before, our hook wraps the trainer's. */
 typedef HRESULT (WINAPI *PFN_DICreateW)(void*, u32, void**, void*);
@@ -1491,11 +1709,24 @@ typedef HRESULT (WINAPI *PFN_DIGetState)(void*, u32, void*);
 typedef HRESULT (WINAPI *PFN_DIGetData)(void*, u32, void*, u32*, u32);
 typedef HRESULT (WINAPI *PFN_DIGetCaps)(void*, void*);
 static PFN_DIGetState o_GetState; static PFN_DIGetData o_GetData; static PFN_DIGetCaps o_GetCaps;
-static const u32 GUID_SysMouse_[4] = { 0x6F1D2B60, 0x11CFD5A0, 0x4544C7BF, 0x00005453 };
+static const u32 GUID_SysMouse_[4]    = { 0x6F1D2B60, 0x11CFD5A0, 0x4544C7BF, 0x00005453 };
+static const u32 GUID_SysKeyboard_[4] = { 0x6F1D2B61, 0x11CFD5A0, 0x4544C7BF, 0x00005453 };
 static void* g_devPtr[8]; static int g_devType[8], g_nDev, g_diState;
 static int   g_menu, g_curX = 200, g_curY = 200, g_clickL, g_clickR, g_lmb;
+static int   g_menuVis;                   /* menu was really drawn in the last frame: only then it takes mouse and keys */
+static int   g_escHold;                   /* menu closed with Esc: hidden from the game until the key is up again */
 
-static int diType(void* dev) {
+/* keys of the open menu the game must not see (DirectInput codes) */
+static int keyHidden(u32 dik) {
+    if (dik == 0x01) return g_menuVis || g_escHold;                          /* Esc */
+    if (!g_menuVis) return 0;
+    switch (dik) {
+    case 0xC8: case 0xD0: case 0xCB: case 0xCD:                              /* arrows */
+    case 0x1C: case 0x9C: case 0xC9: case 0xD1: case 0xD3: case 0x26: return 1;   /* Enter, Num Enter, Page Up/Down, Del, L */
+    }
+    return 0;
+}
+static int diType(void* dev) {                            /* 2 mouse, 3 keyboard */
     u32 caps[11];
     int i;
     for (i = 0; i < g_nDev; i++) if (g_devPtr[i] == dev) return g_devType[i];
@@ -1515,7 +1746,10 @@ static void curMove(int dx, int dy) {
 static HRESULT WINAPI h_GetState(void* dev, u32 cb, void* data) {
     static u8 prev[2];
     HRESULT hr = o_GetState(dev, cb, data);
-    if (hr == 0 && data && g_menu && cb >= 16 && diType(dev) == 2) {
+    int t;
+    if (hr != 0 || !data || (!g_menuVis && !g_escHold)) return hr;
+    t = diType(dev);
+    if (t == 2 && g_menuVis && cb >= 16) {
         int* ms = (int*)data; u8* b = (u8*)data + 12;
         curMove(ms[0], ms[1]);
         if ((b[0] & 0x80) && !prev[0]) g_clickL = 1;
@@ -1523,14 +1757,29 @@ static HRESULT WINAPI h_GetState(void* dev, u32 cb, void* data) {
         prev[0] = b[0] & 0x80; prev[1] = b[1] & 0x80;
         g_lmb = (b[0] & 0x80) != 0;
         memset(data, 0, cb);                               /* the game sees no mouse while the menu is open */
+    } else if (t == 3 && cb >= 256) {
+        u32 k;
+        for (k = 0; k < 256; k++) if (keyHidden(k)) ((u8*)data)[k] = 0;
     }
     return hr;
 }
 static HRESULT WINAPI h_GetData(void* dev, u32 cbObj, void* rg, u32* inout, u32 flags) {
     HRESULT hr = o_GetData(dev, cbObj, rg, inout, flags);
-    u32 i, n;
-    if ((hr != 0 && hr != 1) || !inout || !g_menu || diType(dev) != 2) return hr;
+    u32 i, n, k = 0;
+    int t;
+    if ((hr != 0 && hr != 1) || !inout || (!g_menuVis && !g_escHold)) return hr;
+    t = diType(dev);
     n = *inout;
+    if (t == 3 && rg && cbObj >= 16) {                     /* drop presses of the menu keys, releases pass */
+        for (i = 0; i < n; i++) {
+            u8* r = (u8*)rg + i * cbObj;
+            if ((((u32*)r)[1] & 0x80) && keyHidden(((u32*)r)[0])) continue;
+            if (k != i) memcpy((u8*)rg + k * cbObj, r, cbObj);
+            k++;
+        }
+        *inout = k;
+    }
+    if (t != 2 || !g_menuVis) return hr;
     if (rg && cbObj >= 16 && !(flags & 1)) {
         for (i = 0; i < n; i++) {
             u32* r = (u32*)((u8*)rg + i * cbObj);
@@ -1561,142 +1810,706 @@ static void diHook(void) {
         ((PFN_Rel)(*(void***)dev)[2])(dev);
         g_diState = 1;
         logS("Menu: mouse hook installed");
+        dev = NULL;
+        if (((PFN_DICreateDev)(*(void***)di)[3])(di, GUID_SysKeyboard_, &dev, NULL) == 0 && dev) {
+            if ((*(void***)dev)[9] != (void*)h_GetState) logS("Menu: the keyboard has its own functions - the game sees the menu keys too");
+            ((PFN_Rel)(*(void***)dev)[2])(dev);
+        }
     }
     ((PFN_Rel)(*(void***)di)[2])(di);
 }
 
-/* ---------------- F6 menu ---------------- */
-enum { MI_TITLE,
-       MI_SEC_FOV, MI_HFOV, MI_VFOV, MI_BOTH, MI_FOVPRE, MI_MFOVH, MI_MFOVV,
-       MI_SEC_FPS, MI_FPS, MI_FPSPRE,
-       MI_SEC_HUD, MI_HUDALL, MI_HUDLAY, MI_HUDRX, MI_HUDRY, MI_HUDADV,
-       MI_HUD0, MI_HUD1, MI_HUD2, MI_HUD3, MI_HUD4, MI_HUD5, MI_HUD6, MI_HUD7, MI_HUDRESET,
-       MI_SEC_TXT, MI_TXTSUB, MI_TXTSUBX, MI_TXTSUBY, MI_TXTMENU, MI_TXTRESET,
-       MI_SEC_MISC, MI_INFO, MI_CLOSE, MI_COUNT };
-#define MI_HUDLAST MI_HUD7
-static int rowVisible(int i) { return !(i >= MI_HUD0 && i <= MI_HUDLAST) || g_hudAdv; }
-static int isHeaderRow(int r) { return r == MI_SEC_FOV || r == MI_SEC_FPS || r == MI_SEC_HUD || r == MI_SEC_TXT || r == MI_SEC_MISC; }
-static int isButtonRow(int r) { return r == MI_BOTH || r == MI_FOVPRE || r == MI_FPSPRE || r == MI_HUDLAY; }
-static int isSliderRow(int r) { return r == MI_HFOV || r == MI_VFOV || r == MI_MFOVH || r == MI_MFOVV || r == MI_FPS || r == MI_HUDALL || r == MI_HUDRX || r == MI_HUDRY || (r >= MI_HUD0 && r <= MI_HUDLAST) || (r >= MI_TXTSUB && r <= MI_TXTMENU); }
-#define SL_W 360                                   /* slider bar width in px */
-static int g_rowY[MI_COUNT], g_panX, g_panY, g_panW, g_rowH = 22, g_barX, g_drag = -1;
-static int g_btnMinus[4], g_btnPlus[4], g_btnStep[4], g_btnLink[4], g_btnPre[5][4], g_btnLay[4][4], g_btnFps[7][4];
-static const int g_fovPre[5] = { 0, 90, 100, 110, 120 };
+/* ---------------- F6 menu (v0.31: built like the trainer's F5 menu) ----------------
+   Fixed-size panel in the middle of the screen: categories on the left, on the right the lines of the chosen
+   category with the columns name / value / key. One table (g_items) drives drawing, mouse and keyboard.
+   New entries: M_* + a line in g_items and g_itemsDe, value in sliderDef/sliderGet/sliderSet or itemStep/itemValue. */
+enum { PG_FOV, PG_DISPLAY, PG_HUD, PG_SUB, PG_GMENU, PG_SETUP, NPAGE };
+static const char* const g_pageName[2][NPAGE] = {
+    { "Field of view", "Display", "HUD", "Subtitles", "Game menus", "Settings" },
+    { "Sichtfeld (FOV)", "Anzeige", "HUD", "Untertitel", "Spielmenues", "Einstellungen" }
+};
+enum { T_HEAD, T_SLIDER, T_CYCLE, T_TOGGLE, T_ACTION };
+enum { H_FOV, M_HFOV, M_VFOV, M_FOVPRE, M_FOVLINK, M_ZOOM, M_ZOOMST, M_FOVRESET,
+       H_FPS, M_FPS, M_FPSPRE, H_WIN, M_MON, M_RES, M_BORDER, M_HORPLUS,
+       H_HUD, M_HUDALL, M_HUDLAY, M_HUDX, M_HUDY, H_HUDSEP, M_HUDSEP,
+       M_HUD0, M_HUD1, M_HUD2, M_HUD3, M_HUD4, M_HUD5, M_HUD6, M_HUD7, M_HUDRESET,
+       H_SUB, M_SUB, M_SUBX, M_SUBY, M_SUBRESET,
+       H_GMENU, M_MFOVH, M_MFOVV, M_TXTMENU, M_GMRESET,
+       H_OVL, M_LANG, M_MENUSIZE, M_INFO,
+       H_SHOT, M_SHOT, M_SHOTGAME, M_COUNT };
+typedef struct { u8 page, type; const char* name; const char* key; const char* help; } Item;     /* name: up to 20 characters */
+#define HELP_SINGLE "Own size of this element; changing it switches the separate sizes on"
+static const Item g_items[M_COUNT] = {
+    [H_FOV]      = { PG_FOV, T_HEAD,   "In game", "", "" },
+    [M_HFOV]     = { PG_FOV, T_SLIDER, "Horizontal (H-FOV)", "Ins/Home", "auto = widescreen default. Without link, V-FOV keeps the value it has now" },
+    [M_VFOV]     = { PG_FOV, T_SLIDER, "Vertical (V-FOV)", "Shift+Ins/Home", "auto = matches H-FOV, image undistorted. An own value stretches or squeezes the image" },
+    [M_FOVPRE]   = { PG_FOV, T_CYCLE,  "Preset", "", "Sets H-FOV and puts V-FOV back to auto (undistorted)" },
+    [M_FOVLINK]  = { PG_FOV, T_TOGGLE, "Link H and V", "", "The two sliders above move together and keep their ratio" },
+    [M_ZOOM]     = { PG_FOV, T_CYCLE,  "Zoom (H + V)", "Ctrl+Ins/Home", "Changes both by one zoom step, the ratio is kept" },
+    [M_ZOOMST]   = { PG_FOV, T_CYCLE,  "Zoom step", "", "Degrees per step for the line above and for Ctrl+Ins/Home" },
+    [M_FOVRESET] = { PG_FOV, T_ACTION, "Reset field of view", "", "H-FOV and V-FOV back to auto" },
+    [H_FPS]      = { PG_DISPLAY, T_HEAD,   "Frame rate", "", "" },
+    [M_FPS]      = { PG_DISPLAY, T_SLIDER, "FPS limit", "", "Highest frame rate, off = unlimited" },
+    [M_FPSPRE]   = { PG_DISPLAY, T_CYCLE,  "Preset", "Num/", "Common frame rate limits" },
+    [H_WIN]      = { PG_DISPLAY, T_HEAD,   "Window (used from the next start of the game)", "", "" },
+    [M_MON]      = { PG_DISPLAY, T_CYCLE,  "Monitor", "", "auto = main monitor. The game also renders on the graphics adapter of this monitor" },
+    [M_RES]      = { PG_DISPLAY, T_CYCLE,  "Resolution", "", "auto = size of the monitor, willrock.ini = resolution set in the game's options" },
+    [M_BORDER]   = { PG_DISPLAY, T_TOGGLE, "Borderless window", "", "ON = window without a frame, OFF = as set in the game's options" },
+    [M_HORPLUS]  = { PG_DISPLAY, T_TOGGLE, "Widescreen (Hor+)", "", "ON = wide screens show more at the sides, OFF = original 4:3 view, stretched" },
+    [H_HUD]      = { PG_HUD, T_HEAD,   "Size and position", "", "" },
+    [M_HUDALL]   = { PG_HUD, T_SLIDER, "Size", "", "Size of all HUD elements, also sets the single sizes below" },
+    [M_HUDLAY]   = { PG_HUD, T_CYCLE,  "Layout", "", "Where health, armor, ammo and gold are shown" },
+    [M_HUDX]     = { PG_HUD, T_SLIDER, "Margin X", "", "Extra distance to the left/right edge (no effect with the layout Bottom center)" },
+    [M_HUDY]     = { PG_HUD, T_SLIDER, "Margin Y", "", "Extra distance to the top/bottom edge" },
+    [H_HUDSEP]   = { PG_HUD, T_HEAD,   "Single elements", "", "" },
+    [M_HUDSEP]   = { PG_HUD, T_TOGGLE, "Separate sizes", "", "Every element gets its own size, starting with the size above" },
+    [M_HUD0]     = { PG_HUD, T_SLIDER, "Health", "", HELP_SINGLE },
+    [M_HUD1]     = { PG_HUD, T_SLIDER, "Armor", "", HELP_SINGLE },
+    [M_HUD2]     = { PG_HUD, T_SLIDER, "Ammo", "", HELP_SINGLE },
+    [M_HUD3]     = { PG_HUD, T_SLIDER, "Gold", "", HELP_SINGLE },
+    [M_HUD4]     = { PG_HUD, T_SLIDER, "Power-up 1", "", HELP_SINGLE },
+    [M_HUD5]     = { PG_HUD, T_SLIDER, "Power-up 2", "", HELP_SINGLE },
+    [M_HUD6]     = { PG_HUD, T_SLIDER, "Power-up 3", "", HELP_SINGLE },
+    [M_HUD7]     = { PG_HUD, T_SLIDER, "Boss bar", "", HELP_SINGLE },
+    [M_HUDRESET] = { PG_HUD, T_ACTION, "Reset HUD", "", "Sizes, layout and margins back to default" },
+    [H_SUB]      = { PG_SUB, T_HEAD,   "Subtitles and messages", "", "" },
+    [M_SUB]      = { PG_SUB, T_SLIDER, "Size", "", "Text size of subtitles and messages in the game" },
+    [M_SUBX]     = { PG_SUB, T_SLIDER, "Position X", "", "- = further left, + = further right" },
+    [M_SUBY]     = { PG_SUB, T_SLIDER, "Position Y", "", "- = further up, + = further down" },
+    [M_SUBRESET] = { PG_SUB, T_ACTION, "Reset subtitles", "", "Size and position back to default" },
+    [H_GMENU]    = { PG_GMENU, T_HEAD,   "Main menu and pause menu", "", "" },
+    [M_MFOVH]    = { PG_GMENU, T_SLIDER, "Horizontal (H-FOV)", "", "Field of view of the 3D scene behind the menus, independent of the game" },
+    [M_MFOVV]    = { PG_GMENU, T_SLIDER, "Vertical (V-FOV)", "", "auto = matches the H-FOV above, image undistorted" },
+    [M_TXTMENU]  = { PG_GMENU, T_SLIDER, "Text size", "", "Text in the game's menus and on the loading screen" },
+    [M_GMRESET]  = { PG_GMENU, T_ACTION, "Reset game menus", "", "Field of view as in game, normal text size" },
+    [H_OVL]      = { PG_SETUP, T_HEAD,   "Overlay", "", "" },
+    [M_LANG]     = { PG_SETUP, T_CYCLE,  "Sprache / Language", "L", "Language of this menu and the info line" },
+    [M_MENUSIZE] = { PG_SETUP, T_CYCLE,  "Menu size", "", "Size of this menu, auto = by screen size. Reduced if it does not fit" },
+    [M_INFO]     = { PG_SETUP, T_TOGGLE, "Info line", "F12", "Frame rate, video memory and field of view at the top left of the screen" },
+    [H_SHOT]     = { PG_SETUP, T_HEAD,   "Screenshots (PNG, folder \"screenshots\" of the game)", "", "" },
+    [M_SHOT]     = { PG_SETUP, T_ACTION, "Take screenshot", "F9", "Picture as on screen, with this menu, the info line and the trainer's display" },
+    [M_SHOTGAME] = { PG_SETUP, T_ACTION, "Game picture only", "Shift+F9", "Screenshot without menus, info line and the trainer's display" },
+};
+/* German texts; missing entry or NULL = same as English */
+#define HELP_SINGLE_DE "Eigene Groesse dieses Teils; beim Aendern gehen die einzelnen Groessen an"
+typedef struct { const char* name; const char* key; const char* help; } ItemDe;
+static const ItemDe g_itemsDe[M_COUNT] = {
+    [H_FOV]      = { "Im Spiel", NULL, NULL },
+    [M_HFOV]     = { NULL, "Einfg/Pos1", "auto = Breitbild-Standard. Ohne Koppeln behaelt V-FOV seinen jetzigen Wert" },
+    [M_VFOV]     = { "Vertikal (V-FOV)", "Shift+Einfg/Pos1", "auto = passend zu H-FOV, unverzerrt. Ein eigener Wert streckt oder staucht das Bild" },
+    [M_FOVPRE]   = { "Vorgabe", NULL, "Setzt H-FOV und stellt V-FOV zurueck auf auto (unverzerrt)" },
+    [M_FOVLINK]  = { "H und V koppeln", NULL, "Die beiden Regler oben bewegen sich gemeinsam und behalten ihr Verhaeltnis" },
+    [M_ZOOM]     = { NULL, "Strg+Einfg/Pos1", "Aendert beide um einen Zoom-Schritt, das Verhaeltnis bleibt" },
+    [M_ZOOMST]   = { "Zoom-Schritt", NULL, "Grad pro Schritt fuer die Zeile darueber und fuer Strg+Einfg/Pos1" },
+    [M_FOVRESET] = { "Sichtfeld zuruecksetzen", NULL, "H-FOV und V-FOV zurueck auf auto" },
+    [H_FPS]      = { "Bildrate", NULL, NULL },
+    [M_FPS]      = { "FPS-Limit", NULL, "Hoechste Bildrate, aus = unbegrenzt" },
+    [M_FPSPRE]   = { "Vorgabe", NULL, "Uebliche Grenzen fuer die Bildrate" },
+    [H_WIN]      = { "Fenster (gilt ab dem naechsten Spielstart)", NULL, NULL },
+    [M_MON]      = { NULL, NULL, "auto = Hauptmonitor. Das Spiel nutzt auch den Grafikadapter dieses Monitors" },
+    [M_RES]      = { "Aufloesung", NULL, "auto = Groesse des Monitors, willrock.ini = Aufloesung aus den Spieloptionen" },
+    [M_BORDER]   = { "Randloses Fenster", NULL, "AN = Fenster ohne Rahmen, AUS = wie in den Spieloptionen eingestellt" },
+    [M_HORPLUS]  = { "Breitbild (Hor+)", NULL, "AN = Breitbild zeigt seitlich mehr, AUS = urspruengliche 4:3-Ansicht, gestreckt" },
+    [H_HUD]      = { "Groesse und Position", NULL, NULL },
+    [M_HUDALL]   = { "Groesse", NULL, "Groesse aller HUD-Teile, setzt auch die einzelnen Groessen unten" },
+    [M_HUDLAY]   = { "Anordnung", NULL, "Wo Leben, Ruestung, Munition und Gold stehen" },
+    [M_HUDX]     = { "Abstand X", NULL, "Mehr Abstand zum linken/rechten Rand (ohne Wirkung bei der Anordnung Unten Mitte)" },
+    [M_HUDY]     = { "Abstand Y", NULL, "Mehr Abstand zum oberen/unteren Rand" },
+    [H_HUDSEP]   = { "Einzelne Teile", NULL, NULL },
+    [M_HUDSEP]   = { "Einzelne Groessen", NULL, "Jedes Teil bekommt seine eigene Groesse, am Anfang die Groesse von oben" },
+    [M_HUD0]     = { "Leben", NULL, HELP_SINGLE_DE },
+    [M_HUD1]     = { "Ruestung", NULL, HELP_SINGLE_DE },
+    [M_HUD2]     = { "Munition", NULL, HELP_SINGLE_DE },
+    [M_HUD3]     = { "Gold", NULL, HELP_SINGLE_DE },
+    [M_HUD4]     = { "Power-up 1", NULL, HELP_SINGLE_DE },
+    [M_HUD5]     = { "Power-up 2", NULL, HELP_SINGLE_DE },
+    [M_HUD6]     = { "Power-up 3", NULL, HELP_SINGLE_DE },
+    [M_HUD7]     = { "Boss-Leiste", NULL, HELP_SINGLE_DE },
+    [M_HUDRESET] = { "HUD zuruecksetzen", NULL, "Groessen, Anordnung und Abstaende zurueck auf Standard" },
+    [H_SUB]      = { "Untertitel und Meldungen", NULL, NULL },
+    [M_SUB]      = { "Groesse", NULL, "Schriftgroesse von Untertiteln und Meldungen im Spiel" },
+    [M_SUBX]     = { NULL, NULL, "- = weiter links, + = weiter rechts" },
+    [M_SUBY]     = { NULL, NULL, "- = weiter oben, + = weiter unten" },
+    [M_SUBRESET] = { "Untertitel zuruecksetzen", NULL, "Groesse und Position zurueck auf Standard" },
+    [H_GMENU]    = { "Hauptmenue und Pausemenue", NULL, NULL },
+    [M_MFOVH]    = { NULL, NULL, "Sichtfeld der 3D-Szene hinter den Menues, unabhaengig vom Spiel" },
+    [M_MFOVV]    = { "Vertikal (V-FOV)", NULL, "auto = passend zum H-FOV darueber, Bild unverzerrt" },
+    [M_TXTMENU]  = { "Schriftgroesse", NULL, "Schrift in den Menues des Spiels und im Ladebildschirm" },
+    [M_GMRESET]  = { "Spielmenues zuruecksetzen", NULL, "Sichtfeld wie im Spiel, normale Schriftgroesse" },
+    [M_LANG]     = { NULL, NULL, "Sprache dieses Menues und der Info-Zeile" },
+    [M_MENUSIZE] = { "Menuegroesse", NULL, "Groesse dieses Menues, auto = nach Bildgroesse. Wird bei Platzmangel verkleinert" },
+    [M_INFO]     = { "Info-Zeile", NULL, "Bildrate, Grafikspeicher und Sichtfeld oben links im Bild" },
+    [H_SHOT]     = { "Screenshots (PNG, Ordner \"screenshots\" im Spiel)", NULL, NULL },
+    [M_SHOT]     = { "Screenshot machen", NULL, "Bild wie auf dem Schirm, mit diesem Menue, Info-Zeile und Trainer-Anzeige" },
+    [M_SHOTGAME] = { "Nur das Spielbild", NULL, "Screenshot ohne Menues, Info-Zeile und Trainer-Anzeige" },
+};
+static const char* itemName(int id) { return g_lang && g_itemsDe[id].name ? g_itemsDe[id].name : g_items[id].name; }
+static const char* itemKey(int id)  { return g_lang && g_itemsDe[id].key  ? g_itemsDe[id].key  : g_items[id].key; }
+static const char* itemHelp(int id) { return g_lang && g_itemsDe[id].help ? g_itemsDe[id].help : g_items[id].help; }
+/* overview on the settings page: name, value; NULL name = heading */
+#define NKEYHELP 10
+static const char* const g_keyHelp[2][NKEYHELP][2] = { {
+    { NULL, "Keys in the game" },
+    { "This menu", "F6" }, { "H-FOV", "Ins = -    Home = +    Del = auto" }, { "V-FOV", "the same with Shift" },
+    { "H-FOV and V-FOV", "the same with Ctrl" }, { "FPS limit", "Num/ = next preset" }, { "Info line", "F12" },
+    { NULL, "Mouse in this menu" },
+    { "Name of a line", "click = + or switch, right click = -" }, { "Slider bar", "click or drag, right click = default" }
+}, {
+    { NULL, "Tasten im Spiel" },
+    { "Dieses Menue", "F6" }, { "H-FOV", "Einfg = -    Pos1 = +    Entf = auto" }, { "V-FOV", "dasselbe mit Shift" },
+    { "H-FOV und V-FOV", "dasselbe mit Strg" }, { "FPS-Limit", "Num/ = naechste Vorgabe" }, { "Info-Zeile", "F12" },
+    { NULL, "Maus in diesem Menue" },
+    { "Name einer Zeile", "Klick = + oder umschalten, Rechtsklick = -" }, { "Reglerbalken", "klicken oder ziehen, Rechtsklick = Standard" }
+} };
+
+#define ACT_NONE -1
+#define ACT_CAT  1000                             /* + category */
+#define MAXL 64
+enum { PN_FULL, PN_SIDE, PN_PAGE };               /* whole width (title, status, help) / categories / page */
+typedef struct {
+    int   act, row, y, x0, x1;                    /* y, x0, x1 = click area on the surface */
+    u8    pane, head, sl;                         /* head: section heading, sl: slider bar */
+    u32   col, vcol, kcol;
+    float frac;
+    char  txt[128], val[64], key[40];             /* name, value column, right-aligned column */
+} MLine;
+static MLine g_ln[MAXL + 1];                      /* last one = scratch when full */
+static int   g_nl, g_nLinesDrawn, g_rowC, g_rowH = 19, g_barX0, g_barX1, g_drag = -1;
+static int   g_page, g_pageSel[NPAGE], g_sel;     /* selected line (item id); every page remembers its own */
+static int   g_selX, g_selY;                      /* cursor position at the last selection by mouse */
 static float g_dragRatio = 1.0f;
-static int g_nVisRows = MI_COUNT;
 static float g_bothStep = 2.0f;
 
-static int inRect(const int* r) { return g_curX >= r[0] && g_curX < r[2] && g_curY >= r[1] && g_curY < r[3]; }
-static int hitRow(void) {
-    int i;
-    if (g_curX < g_panX || g_curX > g_panX + g_panW) return -1;
-    for (i = 1; i < MI_COUNT; i++) if (!isHeaderRow(i) && g_curY >= g_rowY[i] && g_curY < g_rowY[i] + g_rowH) return i;
-    return -1;
+static void setSel(int id) { g_sel = id; g_pageSel[g_page] = id; }
+static void goPage(int pg) { g_page = pg; g_sel = g_pageSel[pg]; g_drag = -1; }
+
+/* ---- values ---- */
+typedef struct { float mn, mx, inv, step; } SliderDef;      /* 1/inv = smallest step (drag), step = keys and clicks */
+static int sliderDef(int id, SliderDef* d) {
+    d->inv = 1; d->step = 1;
+    if (id == M_HFOV || id == M_MFOVH) { d->mn = 60; d->mx = 150; }
+    else if (id == M_VFOV || id == M_MFOVV) { d->mn = 30; d->mx = 130; }
+    else if (id == M_FPS) { d->mn = 0; d->mx = 240; }
+    else if (id == M_HUDX || id == M_HUDY) { d->mn = -20; d->mx = 300; }
+    else if (id == M_SUBX || id == M_SUBY) { d->mn = -300; d->mx = 300; d->step = 5; }
+    else if (id == M_HUDALL || id == M_SUB || id == M_TXTMENU || (id >= M_HUD0 && id <= M_HUD7)) { d->mn = 0.5f; d->mx = 3; d->inv = 20; d->step = 0.05f; }
+    else return 0;
+    return 1;
 }
-static void sliderFromCursor(int item) {
-    float f = (float)(g_curX - g_barX) / (float)SL_W;
-    if (f < 0) f = 0;
-    if (f > 1) f = 1;
-    if (item == MI_HUDALL) {
-        int k;
-        float v = (float)(int)((0.5f + f * 2.5f) * 20.0f + 0.5f) / 20.0f;
-        g_hudAll = v;
-        for (k = 0; k < NHUD; k++) { g_hudScale[k] = v; hudSave(k); }
-        hudSaveLayout();
+static float sliderGet(int id) {
+    float h, v;
+    if (id == M_HFOV || id == M_VFOV) { fovOf(g_fovH, g_fovV, &h, &v); return id == M_HFOV ? h : v; }
+    if (id == M_MFOVH || id == M_MFOVV) {
+        if (menuFovOn()) fovOf(g_fovMH, g_fovMV, &h, &v); else fovOf(g_fovH, g_fovV, &h, &v);
+        return id == M_MFOVH ? h : v;
+    }
+    if (id >= M_HUD0 && id <= M_HUD7) return hudS(id - M_HUD0);
+    switch (id) {
+    case M_FPS:     return g_fpsLim;
+    case M_HUDALL:  return g_hudAll;
+    case M_HUDX:    return g_hudMarginX;
+    case M_HUDY:    return g_hudMarginY;
+    case M_SUB:     return g_txtSub;
+    case M_SUBX:    return g_txtSubX;
+    case M_SUBY:    return g_txtSubY;
+    case M_TXTMENU: return g_txtMenu;
+    }
+    return 0;
+}
+static void hudSetAll(float v) {
+    int k;
+    g_hudAll = v;
+    for (k = 0; k < NHUD; k++) { g_hudScale[k] = v; hudSave(k); }
+    hudSaveLayout();
+}
+static void hudSeparate(int on) {
+    int k;
+    g_hudAdv = on;
+    if (on) for (k = 0; k < NHUD; k++) { g_hudScale[k] = g_hudAll; hudSave(k); }   /* start from the common size */
+    WritePrivateProfileStringA("Graphics", "HUDSeparate", on ? "1" : "0", g_iniPath);
+}
+/* start: first value of a drag or a single step (H/V ratio and frozen V-FOV are taken then) */
+static void sliderSet(int id, float v, int start) {
+    SliderDef d;
+    if (!sliderDef(id, &d)) return;
+    if (v < d.mn) v = d.mn;
+    if (v > d.mx) v = d.mx;
+    v = (float)(int)(v * d.inv + (v < 0 ? -0.5f : 0.5f)) / d.inv;
+    if (id == M_FPS && v > 0.5f && v < 10.0f) v = v < 5.0f ? 0.0f : 10.0f;        /* below 10 FPS the menu could hardly be used */
+    if (start) { g_dragRatio = fovRatio(); if (id == M_HFOV) fovFreezeV(); }
+    else if (v == sliderGet(id)) return;
+    if (id >= M_HUD0 && id <= M_HUD7) {
+        if (!g_hudAdv) hudSeparate(1);
+        g_hudScale[id - M_HUD0] = v; hudSave(id - M_HUD0);
         return;
     }
-    if (item == MI_FPS) {
-        g_fpsLim = (float)(int)(f * 240.0f + 0.5f);       /* 0 = off */
-        fpsSave();
-        return;
-    }
-    if (item == MI_HUDRX || item == MI_HUDRY) {
-        float v = (float)(int)(-20.0f + f * 320.0f + 0.5f);
-        if (item == MI_HUDRX) g_hudMarginX = v; else g_hudMarginY = v;
-        hudSaveLayout();
-        return;
-    }
-    if (item == MI_TXTSUB || item == MI_TXTMENU) {
-        float v = (float)(int)((0.5f + f * 2.5f) * 20.0f + 0.5f) / 20.0f;   /* 0.5 .. 3.0 */
-        if (item == MI_TXTSUB) g_txtSub = v; else g_txtMenu = v;
-        txtSave();
-        return;
-    }
-    if (item == MI_TXTSUBX || item == MI_TXTSUBY) {
-        float v = (float)(int)(-300.0f + f * 600.0f + (f * 600.0f >= 300.0f ? 0.5f : -0.5f));   /* -300 .. 300 units of 1024x768 */
-        if (item == MI_TXTSUBX) g_txtSubX = v; else g_txtSubY = v;
-        txtSave();
-        return;
-    }
-    if (item >= MI_HUD0 && item <= MI_HUDLAST) {
-        float v = 0.5f + f * 2.5f;                     /* 0.5 .. 3.0 in 0.05 steps */
-        v = (float)(int)(v * 20.0f + 0.5f) / 20.0f;
-        g_hudScale[item - MI_HUD0] = v; hudSave(item - MI_HUD0);
-        return;
-    }
-    if (item == MI_MFOVH) { g_fovMH = (float)(int)(60.0f + f * 90.0f + 0.5f); fovApply(); return; }
-    if (item == MI_MFOVV) { g_fovMV = (float)(int)(30.0f + f * 100.0f + 0.5f); fovApply(); return; }
-    if (item == MI_HFOV) {
-        float h = (float)(int)(60.0f + f * 90.0f + 0.5f);
-        if (g_fovLink && g_fovV > 1.0f) fovSetPair(h, g_dragRatio, 1); else g_fovH = h;
-    } else if (item == MI_VFOV) {
-        float v = (float)(int)(30.0f + f * 100.0f + 0.5f);
+    switch (id) {
+    case M_HFOV:
+        if (g_fovLink && g_fovV > 1.0f) fovSetPair(v, g_dragRatio, 1); else g_fovH = v;
+        fovApply(); break;
+    case M_VFOV:
         if (g_fovLink) { float hv = hFromV(v, g_dragRatio); if (hv >= 60.0f && hv <= 150.0f) { g_fovV = v; g_fovH = hv; } else fovSetPair(hv, g_dragRatio, 1); }
         else g_fovV = v;
+        fovApply(); break;
+    case M_MFOVH:   g_fovMH = v; fovApply(); break;
+    case M_MFOVV:   g_fovMV = v; fovApply(); break;
+    case M_FPS:     g_fpsLim = v; fpsSave(); break;
+    case M_HUDALL:  hudSetAll(v); break;
+    case M_HUDX:    g_hudMarginX = v; hudSaveLayout(); break;
+    case M_HUDY:    g_hudMarginY = v; hudSaveLayout(); break;
+    case M_SUB:     g_txtSub = v; txtSave(); break;
+    case M_SUBX:    g_txtSubX = v; txtSave(); break;
+    case M_SUBY:    g_txtSubY = v; txtSave(); break;
+    case M_TXTMENU: g_txtMenu = v; txtSave(); break;
     }
-    fovApply();
+}
+static void sliderFromCursor(int id, int start) {
+    SliderDef d;
+    float f;
+    if (g_barX1 <= g_barX0 || !sliderDef(id, &d)) return;
+    f = (float)(g_curX - g_barX0) / (float)(g_barX1 - g_barX0);
+    if (f < 0) f = 0;
+    if (f > 1) f = 1;
+    sliderSet(id, d.mn + f * (d.mx - d.mn), start);
+}
+
+/* next/previous entry of a sorted list, wraps around */
+static int presetStep(const int* t, int n, float cur, int dir) {
+    int k;
+    if (dir > 0) { for (k = 0; k < n; k++) if ((float)t[k] > cur + 0.5f) return t[k]; return t[0]; }
+    for (k = n - 1; k >= 0; k--) if ((float)t[k] < cur - 0.5f) return t[k];
+    return t[n - 1];
+}
+static const int g_fovPre[5] = { 0, 90, 100, 110, 120 };
+static void fovPreset(int deg) { g_fovH = (float)deg; g_fovV = 0; fovApply(); }
+
+/* window settings: only written to wrgfx.ini, the running game keeps its own values */
+static void winSave(int id) {
+    char v[16];
+    if (id == M_MON) { if (g_nextMon > 0) s_dec(v, g_nextMon); else s_cpy(v, g_nextMon ? "game" : "auto"); WritePrivateProfileStringA("Graphics", "Monitor", v, g_iniPath); }
+    else if (id == M_RES) WritePrivateProfileStringA("Graphics", "Resolution", g_nextRes == 0 ? "auto" : g_nextRes == 1 ? "off" : g_resIni, g_iniPath);
+    else if (id == M_BORDER) WritePrivateProfileStringA("Graphics", "Borderless", g_nextBorder ? "1" : "0", g_iniPath);
+    else if (id == M_HORPLUS) WritePrivateProfileStringA("Graphics", "HorPlus", g_nextHorPlus ? "1" : "0", g_iniPath);
+}
+static int winChanged(void) { return g_nextMon != g_monSel || g_nextRes != g_resMode || g_nextBorder != g_borderless || g_nextHorPlus != g_horplus; }
+static int nextMonIdx(void) {                               /* monitor "auto"/"game"/n stands for (like pickMonitor), -1 = none */
+    int i;
+    if (g_nextMon >= 1 && g_nextMon <= g_nMon) return g_nextMon - 1;
+    if (g_nextMon == -1) for (i = 0; i < g_nMon; i++) if (s_ieq(g_mons[i].dev, g_monDev)) return i;
+    for (i = 0; i < g_nMon; i++) if (g_mons[i].primary) return i;
+    return g_nMon ? 0 : -1;
+}
+
+static int itemOn(int id) {
+    return id == M_FOVLINK ? g_fovLink : id == M_BORDER ? g_nextBorder : id == M_HORPLUS ? g_nextHorPlus : id == M_HUDSEP ? g_hudAdv : id == M_INFO ? g_vram : 0;
+}
+static void itemToggle(int id) {
+    if (id == M_FOVLINK) { g_fovLink ^= 1; WritePrivateProfileStringA("Graphics", "FOVLink", g_fovLink ? "1" : "0", g_iniPath); }
+    else if (id == M_BORDER) { g_nextBorder ^= 1; winSave(id); }
+    else if (id == M_HORPLUS) { g_nextHorPlus ^= 1; winSave(id); }
+    else if (id == M_HUDSEP) hudSeparate(!g_hudAdv);
+    else if (id == M_INFO) infoToggle();
+}
+/* lines with a value: one step up or down */
+static void itemStep(int id, int dir) {
+    SliderDef d;
+    if (sliderDef(id, &d)) {
+        float v = sliderGet(id);
+        if (d.inv == 1) v = (float)(int)(v + (v < 0 ? -0.5f : 0.5f));             /* auto values have decimals */
+        v += (float)dir * d.step;
+        if (id == M_FPS && v > 0.5f && v < 10.0f) v = dir > 0 ? 10.0f : 0.0f;
+        sliderSet(id, v, 1);
+        return;
+    }
+    switch (id) {
+    case M_FOVPRE: fovPreset(presetStep(g_fovPre, 5, g_fovH > 1.0f ? g_fovH : 0.0f, dir)); break;
+    case M_FPSPRE: g_fpsLim = (float)presetStep(g_fpsPre, 7, g_fpsLim, dir); fpsSave(); break;
+    case M_ZOOM:   fovStepBoth((float)dir * g_bothStep); fovApply(); break;
+    case M_ZOOMST: g_bothStep = dir > 0 ? (g_bothStep < 1.5f ? 2.0f : g_bothStep < 3.0f ? 5.0f : 1.0f) : (g_bothStep < 1.5f ? 5.0f : g_bothStep < 3.0f ? 1.0f : 2.0f); break;
+    case M_HUDLAY: g_hudLayout = (g_hudLayout + dir + 4) % 4; hudSaveLayout(); break;
+    case M_RES:    { int n = g_resIni[0] ? 3 : 2; g_nextRes = (g_nextRes + dir + n) % n; winSave(id); break; }
+    case M_MON: {                                            /* auto, adapter of willrock.ini (if known), 1..n */
+        int lo = g_monDev[0] ? -1 : 0;
+        g_nextMon += dir;
+        if (g_nextMon > g_nMon) g_nextMon = lo;
+        if (g_nextMon < lo) g_nextMon = g_nMon;
+        winSave(id); break; }
+    case M_LANG: langToggle(); break;
+    case M_MENUSIZE: {
+        char v[16];
+        g_menuSize = (g_menuSize + dir + NMENUSIZE) % NMENUSIZE;
+        if (g_menuSize) s_dec(v, g_menuSizes[g_menuSize]); else s_cpy(v, "auto");
+        WritePrivateProfileStringA("Graphics", "MenuSize", v, g_iniPath); break; }
+    }
+}
+static void itemDefault(int id) {
+    int n = 0;
+    if (id >= M_HUD0 && id <= M_HUD7) { if (g_hudAdv) sliderSet(id, 1.0f, 1); return; }
+    switch (id) {
+    case M_HFOV:    g_fovH = 0; fovApply(); break;
+    case M_VFOV:    g_fovV = 0; fovApply(); break;
+    case M_FOVPRE: case M_ZOOM: case M_FOVRESET: fovPreset(0); break;
+    case M_ZOOMST:  g_bothStep = 2.0f; break;
+    case M_FPS: case M_FPSPRE: g_fpsLim = 0; fpsSave(); break;
+    case M_MFOVH:   g_fovMH = 0; fovApply(); break;
+    case M_MFOVV:   g_fovMV = 0; fovApply(); break;
+    case M_HUDALL: case M_SUB: case M_TXTMENU: sliderSet(id, 1.0f, 1); break;
+    case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: sliderSet(id, 0.0f, 1); break;
+    case M_HUDLAY:  g_hudLayout = 0; hudSaveLayout(); break;
+    case M_MON:     g_nextMon = 0; winSave(id); break;
+    case M_RES:     g_nextRes = 0; winSave(id); break;
+    case M_LANG:    if (g_lang) langToggle(); break;
+    case M_MENUSIZE: while (g_menuSize && n++ < NMENUSIZE) itemStep(id, -1); break;
+    case M_FOVLINK: case M_HUDSEP: if (itemOn(id)) itemToggle(id); break;
+    case M_BORDER: case M_HORPLUS: case M_INFO: if (!itemOn(id)) itemToggle(id); break;
+    case M_HUDRESET:
+        g_hudLayout = 0; g_hudMarginX = g_hudMarginY = 0; hudSeparate(0); hudSetAll(1.0f); break;
+    case M_SHOT:     g_shotReq = 1; break;
+    case M_SHOTGAME: g_shotReq = 2; break;
+    case M_SUBRESET: g_txtSub = 1.0f; g_txtSubX = g_txtSubY = 0.0f; txtSave(); break;
+    case M_GMRESET:  g_fovMH = g_fovMV = 0; fovApply(); g_txtMenu = 1.0f; txtSave(); break;
+    }
+}
+static int itemIsValue(int id) { return g_items[id].type == T_SLIDER || g_items[id].type == T_CYCLE; }
+static void itemClick(int id) {
+    if (itemIsValue(id)) itemStep(id, 1);
+    else if (g_items[id].type == T_TOGGLE) itemToggle(id);
+    else if (g_items[id].type == T_ACTION) itemDefault(id);
+}
+/* differs from the default? (green value, number next to the category) */
+static int itemChanged(int id) {
+    if (id >= M_HUD0 && id <= M_HUD7) return g_hudAdv && g_hudScale[id - M_HUD0] != 1.0f;
+    switch (id) {
+    case M_HFOV:   return g_fovH > 1.0f;
+    case M_VFOV:   return g_fovV > 1.0f;
+    case M_MFOVH:  return g_fovMH > 1.0f;
+    case M_MFOVV:  return g_fovMV > 1.0f;
+    case M_FPS: case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: return sliderGet(id) != 0.0f;
+    case M_HUDALL: case M_SUB: case M_TXTMENU: return sliderGet(id) != 1.0f;
+    case M_FOVLINK: case M_HUDSEP: return itemOn(id);
+    case M_BORDER: case M_HORPLUS: case M_INFO: return !itemOn(id);
+    case M_HUDLAY: return g_hudLayout != 0;
+    case M_MON:    return g_nextMon != 0;
+    case M_RES:    return g_nextRes != 0;
+    case M_MENUSIZE: return g_menuSize != 0;
+    }
+    return 0;
+}
+static int pageChanged(int pg) { int i, n = 0; for (i = 0; i < M_COUNT; i++) if (g_items[i].page == pg && itemChanged(i)) n++; return n; }
+
+static void catDec(char* d, int v) { char t[16]; s_dec(t, v); s_cat(d, t); }
+static void catDeg(char* d, float v, const char* tail) { catDec(d, (int)(v + 0.5f)); s_cat(d, tail); }
+static void catSize(char* d, int w, int h) { catDec(d, w); s_cat(d, "x"); catDec(d, h); }
+static void itemValue(int id, char* o) {
+    float h, v = sliderGet(id);
+    int i;
+    o[0] = 0;
+    switch (id) {
+    case M_HFOV: case M_VFOV: case M_MFOVH: case M_MFOVV:
+        if (itemChanged(id)) { catDeg(o, v, TR(" Grad", " deg")); break; }
+        if ((id == M_MFOVH || id == M_MFOVV) && !menuFovOn()) { s_cpy(o, TR("wie im Spiel", "as in game")); break; }
+        s_cpy(o, "auto ("); catDeg(o, v, ")"); break;
+    case M_FOVPRE:
+        if (g_fovV > 1.0f) { s_cpy(o, TR("eigener Wert", "custom")); break; }
+        if (g_fovH < 1.0f) { s_cpy(o, "auto"); break; }
+        for (i = 1; i < 5; i++) if ((int)(g_fovH + 0.5f) == g_fovPre[i]) catDeg(o, g_fovH, TR(" Grad", " deg"));
+        if (!o[0]) s_cpy(o, TR("eigener Wert", "custom"));
+        break;
+    case M_ZOOM: fovOf(g_fovH, g_fovV, &h, &v); s_cpy(o, "H "); catDeg(o, h, "  V "); catDeg(o, v, ""); break;
+    case M_ZOOMST: catDeg(o, g_bothStep, TR(" Grad", " deg")); break;
+    case M_FPS: if (v < 0.5f) s_cpy(o, TR("aus", "off")); else catDeg(o, v, " FPS"); break;
+    case M_FPSPRE:
+        for (i = 0; i < 7; i++) if ((int)(g_fpsLim + 0.5f) == g_fpsPre[i]) { if (i) catDeg(o, g_fpsLim, " FPS"); else s_cpy(o, TR("aus", "off")); }
+        if (!o[0]) s_cpy(o, TR("eigener Wert", "custom"));
+        break;
+    case M_MON:
+        if (g_nextMon == 0) s_cpy(o, "auto: "); else if (g_nextMon < 0) s_cpy(o, "willrock.ini: ");
+        if (g_nextMon > g_nMon) { catDec(o, g_nextMon); s_cat(o, TR(" (fehlt, Hauptmonitor wird benutzt)", " (not found, main monitor is used)")); break; }
+        if ((i = nextMonIdx()) >= 0) { catDec(o, i + 1); s_cat(o, " ("); catSize(o, g_mons[i].r - g_mons[i].l, g_mons[i].b - g_mons[i].t); s_cat(o, g_mons[i].primary ? TR(", Hauptmonitor)", ", main monitor)") : ")"); }
+        break;
+    case M_RES:
+        if (g_nextRes == 1) s_cpy(o, "willrock.ini");
+        else if (g_nextRes == 2) s_cpy(o, g_resIni);
+        else { s_cpy(o, "auto"); if ((i = nextMonIdx()) >= 0) { s_cat(o, " ("); catSize(o, g_mons[i].r - g_mons[i].l, g_mons[i].b - g_mons[i].t); s_cat(o, ")"); } }
+        break;
+    case M_HUDLAY: s_cpy(o, g_layoutName[g_lang][g_hudLayout]); break;
+    case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: if (v > 0.5f) s_cpy(o, "+"); catDec(o, (int)v); break;
+    case M_LANG: s_cpy(o, g_lang ? "Deutsch" : "English"); break;
+    case M_MENUSIZE:
+        if (g_menuSize) { catDec(o, g_menuSizes[g_menuSize]); s_cat(o, " %"); }
+        else { s_cpy(o, "auto ("); catDec(o, g_menuPct); s_cat(o, " %)"); }
+        break;
+    default:
+        if (g_items[id].type == T_SLIDER) {                  /* sizes */
+            s_flt2(o, v); s_cat(o, "x");
+            if (id >= M_HUD0 && id <= M_HUD7 && !g_hud[id - M_HUD0].node) s_cat(o, TR("  (noch nicht da)", "  (not found yet)"));
+        } else if (g_items[id].type == T_TOGGLE) s_cpy(o, itemOn(id) ? TR("AN", "ON") : TR("AUS", "OFF"));
+    }
+}
+
+/* ---- keyboard ---- */
+static u8 g_keyPrev[256];
+static int keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static int keyPressed(int vk) { int d = keyDown(vk), p = g_keyPrev[vk]; g_keyPrev[vk] = (u8)d; return d && !p; }
+/* up, down, left, right, Page Up, Page Down (repeat while held), Enter, Esc, Del, F5, L */
+static const u8 g_navVk[] = { 0x26, 0x28, 0x25, 0x27, 0x21, 0x22, 0x0D, 0x1B, 0x2E, 0x74, 0x4C };
+#define NNAV 11
+static void menuOpen(int on) {
+    int i;
+    g_menu = on; g_drag = -1; g_clickL = g_clickR = 0;
+    if (!on) { g_menuVis = 0; return; }
+    g_curX = g_selX = g_surfW / 2; g_curY = g_selY = g_surfH / 2;
+    for (i = 0; i < NNAV; i++) keyPressed(g_navVk[i]);          /* keys already held do not count */
+    goPage(g_page);
+    if (g_diState < 0) logS("Menu opened without mouse hook");
+}
+static void selStep(int d) {
+    int i, n = 0, cur = -1, ix[MAXL];
+    for (i = 0; i < g_nLinesDrawn; i++) if (g_ln[i].pane == PN_PAGE && g_ln[i].act != ACT_NONE) { if (g_ln[i].act == g_sel) cur = n; ix[n++] = g_ln[i].act; }
+    if (n) setSel(ix[cur < 0 ? 0 : (cur + d + n) % n]);
+}
+static void navKey(int vk) {
+    int id = g_sel, d = vk == 0x25 ? -1 : 1;
+    if (id < 0 || id >= M_COUNT || g_items[id].page != g_page || g_items[id].type == T_HEAD) id = -1;      /* page not drawn yet */
+    switch (vk) {
+    case 0x26: selStep(-1); break;
+    case 0x28: selStep(1); break;
+    case 0x25: case 0x27:
+        if (id < 0) break;
+        if (itemIsValue(id)) itemStep(id, d);
+        else if (g_items[id].type == T_TOGGLE && !itemOn(id) == (d > 0)) itemToggle(id);
+        break;
+    case 0x21: goPage((g_page + NPAGE - 1) % NPAGE); break;
+    case 0x22: goPage((g_page + 1) % NPAGE); break;
+    case 0x0D:
+        if (id < 0) break;
+        if (id == M_HFOV) itemStep(M_FOVPRE, 1); else if (id == M_FPS) itemStep(M_FPSPRE, 1);    /* sliders with presets */
+        else if (g_items[id].type != T_SLIDER) itemClick(id);
+        break;
+    case 0x2E: if (id >= 0 && g_items[id].type != T_ACTION && !keyDown(0x10) && !keyDown(0x11)) itemDefault(id); break;
+    case 0x1B: g_escHold = 3; menuOpen(0); break;                /* the game must not see this Esc */
+    case 0x4C: langToggle(); break;
+    case 0x74: menuOpen(0); break;                               /* F5 opens the trainer's menu: only one of them at a time */
+    }
+}
+static void navTick(void) {
+    static int held;
+    static u32 next;
+    int i;
+    u32 now = GetTickCount();
+    if (!g_menuVis) { held = 0; for (i = 0; i < NNAV; i++) keyPressed(g_navVk[i]); return; }
+    for (i = 0; i < NNAV && g_menu; i++) if (keyPressed(g_navVk[i])) { navKey(g_navVk[i]); held = i < 6 ? g_navVk[i] : 0; next = now + 400; }
+    if (held && !keyDown(held)) held = 0;
+    if (held && g_menu && (int)(now - next) >= 0) { navKey(held); next = now + 70; }
+}
+
+/* ---- mouse ---- */
+static int hitLine(void) {
+    int i;
+    for (i = 0; i < g_nLinesDrawn; i++)
+        if (g_ln[i].act != ACT_NONE && g_curX >= g_ln[i].x0 && g_curX < g_ln[i].x1 && g_curY >= g_ln[i].y && g_curY < g_ln[i].y + g_rowH) return i;
+    return -1;
 }
 static void menuInput(void) {
-    int r = hitRow();
-    if (g_clickL) {
-        if (isSliderRow(r)) {
-            if (g_curX >= g_barX - 6 && g_curX <= g_barX + SL_W + 6) { g_dragRatio = fovRatio(); if (r == MI_HFOV) fovFreezeV(); g_drag = r; sliderFromCursor(r); }
-        } else if (r == MI_BOTH) {
-            if (inRect(g_btnMinus)) { fovStepBoth(-g_bothStep); fovApply(); }
-            else if (inRect(g_btnPlus)) { fovStepBoth(g_bothStep); fovApply(); }
-            else if (inRect(g_btnStep)) g_bothStep = g_bothStep < 1.5f ? 2.0f : g_bothStep < 3.0f ? 5.0f : 1.0f;
-            else if (inRect(g_btnLink)) { g_fovLink ^= 1; WritePrivateProfileStringA("Graphics", "FOVLink", g_fovLink ? "1" : "0", g_iniPath); }
-        } else if (r == MI_FOVPRE) {
-            int k;
-            for (k = 0; k < 5; k++) if (inRect(g_btnPre[k])) { g_fovH = (float)g_fovPre[k]; g_fovV = 0; fovApply(); }
-        } else if (r == MI_FPSPRE) {
-            int k;
-            for (k = 0; k < 7; k++) if (inRect(g_btnFps[k])) { g_fpsLim = (float)g_fpsPre[k]; fpsSave(); }
-        } else if (r == MI_HUDLAY) {
-            int k;
-            for (k = 0; k < 4; k++) if (inRect(g_btnLay[k])) { g_hudLayout = k; hudSaveLayout(); }
-        } else if (r == MI_HUDADV) {
-            int k;
-            g_hudAdv ^= 1;
-            if (g_hudAdv) for (k = 0; k < NHUD; k++) { g_hudScale[k] = g_hudAll; hudSave(k); }   /* start from the common size */
-            WritePrivateProfileStringA("Graphics", "HUDSeparate", g_hudAdv ? "1" : "0", g_iniPath);
-        } else if (r == MI_HUDRESET) { int k; for (k = 0; k < NHUD; k++) { g_hudScale[k] = 1.0f; hudSave(k); } g_hudAll = 1.0f; g_hudLayout = 0; g_hudMarginX = g_hudMarginY = 0; g_hudAdv = 0; WritePrivateProfileStringA("Graphics", "HUDSeparate", "0", g_iniPath); hudSaveLayout(); }
-        else if (r == MI_TXTRESET) { g_txtSub = g_txtMenu = 1.0f; g_txtSubX = g_txtSubY = 0.0f; txtSave(); }
-        else if (r == MI_INFO) g_vram ^= 1;
-        else if (r == MI_CLOSE) g_menu = 0;
-    }
-    if (g_clickR) {                                    /* right click on a slider = back to standard/auto */
-        if (r == MI_HFOV) { g_fovH = 0; fovApply(); }
-        else if (r == MI_VFOV) { g_fovV = 0; fovApply(); }
-        else if (r == MI_MFOVH) { g_fovMH = 0; fovApply(); }
-        else if (r == MI_MFOVV) { g_fovMV = 0; fovApply(); }
-        else if (r == MI_FPS) { g_fpsLim = 0; fpsSave(); }
-        else if (r == MI_BOTH) { fovStepBoth(-g_bothStep); fovApply(); }
-        else if (r >= MI_HUD0 && r <= MI_HUDLAST) { g_hudScale[r - MI_HUD0] = 1.0f; hudSave(r - MI_HUD0); }
-        else if (r == MI_HUDALL) { int k; for (k = 0; k < NHUD; k++) { g_hudScale[k] = 1.0f; hudSave(k); } g_hudAll = 1.0f; hudSaveLayout(); }
-        else if (r == MI_HUDRX) { g_hudMarginX = 0; hudSaveLayout(); }
-        else if (r == MI_HUDRY) { g_hudMarginY = 0; hudSaveLayout(); }
-        else if (r == MI_TXTSUB) { g_txtSub = 1.0f; txtSave(); }
-        else if (r == MI_TXTSUBX) { g_txtSubX = 0.0f; txtSave(); }
-        else if (r == MI_TXTSUBY) { g_txtSubY = 0.0f; txtSave(); }
-        else if (r == MI_TXTMENU) { g_txtMenu = 1.0f; txtSave(); }
+    int r = g_clickL || g_clickR ? hitLine() : -1;
+    if (r >= 0) {
+        int a = g_ln[r].act;
+        if (a >= ACT_CAT) { if (g_clickL) goPage(a - ACT_CAT); }
+        else {
+            int bar = g_ln[r].sl && g_curX >= g_barX0 - 6 && g_curX <= g_barX1 + 6;
+            setSel(a);
+            if (g_clickR) { if (bar) itemDefault(a); else if (itemIsValue(a)) itemStep(a, -1); }
+            else if (bar) { g_drag = a; sliderFromCursor(a, 1); }
+            else itemClick(a);
+        }
     }
     g_clickL = g_clickR = 0;
-    if (g_drag >= 0) { if (g_lmb) sliderFromCursor(g_drag); else g_drag = -1; }
+    if (g_drag >= 0) { if (g_lmb) sliderFromCursor(g_drag, 0); else g_drag = -1; }
+}
+
+/* ---- lines of the menu ---- */
+#define C_WHITE  0x00FFFFFF     /* colours are GDI BGR, same as in the trainer */
+#define C_LIGHT  0x00C0C0C0
+#define C_GREY   0x00A0A0A0
+#define C_DIM    0x00808080
+#define C_GREEN  0x0050F050
+#define C_YELLOW 0x0000FFFF
+#define C_ORANGE 0x0000A5FF
+#define C_HEAD   0x00FFC070
+/* text columns: categories 1..19, page 22..92 */
+#define SB_COL  1
+#define SB_LEN  18
+#define PG_COL  22
+#define PG_LEN  71
+#define VAL_COL (PG_COL + 21)                    /* value column; sliders: bar, then the value */
+#define SL_LEN  22
+#define SLV_COL (VAL_COL + SL_LEN + 1)
+static MLine* addL(int pane, int row, u32 col, int act) {
+    MLine* l = &g_ln[g_nl < MAXL ? g_nl++ : MAXL];
+    l->act = act; l->row = row; l->pane = (u8)pane; l->head = l->sl = 0;
+    l->col = l->vcol = col; l->kcol = C_GREY;
+    l->txt[0] = l->val[0] = l->key[0] = 0;
+    return l;
+}
+static MLine* pageLine(u32 col, int act) { return addL(PN_PAGE, g_rowC++, col, act); }
+static void headLine(const char* s) {
+    MLine* l;
+    if (g_rowC > 1) g_rowC++;
+    l = pageLine(C_HEAD, ACT_NONE); l->head = 1;
+    s_cpy(l->txt, s);
+}
+static void clip(char* s, int n) { if (s_len(s) > n) s[n] = 0; }
+static void addItemLine(int id) {
+    const Item* it = &g_items[id];
+    MLine* l;
+    SliderDef d;
+    if (it->type == T_HEAD) { headLine(itemName(id)); return; }
+    if (it->type == T_ACTION && it->page != PG_SETUP) g_rowC++;
+    l = pageLine(C_WHITE, id);
+    s_cpy(l->txt, itemName(id)); s_cpy(l->key, itemKey(id));
+    itemValue(id, l->val);
+    if (itemChanged(id)) l->vcol = C_GREEN;
+    if (it->type == T_TOGGLE) l->vcol = itemOn(id) ? C_GREEN : C_DIM;
+    else if (it->type == T_CYCLE) { char v[64]; s_cpy(v, l->val); s_cpy(l->val, "< "); s_cat(l->val, v); s_cat(l->val, " >"); }
+    else if (it->type == T_SLIDER && sliderDef(id, &d)) {
+        l->sl = 1; l->frac = (sliderGet(id) - d.mn) / (d.mx - d.mn);
+        if (l->frac < 0) l->frac = 0;
+        if (l->frac > 1) l->frac = 1;
+    }
+    if ((id >= M_HUD0 && id <= M_HUD7 && !g_hudAdv) || (id == M_HUDX && g_hudLayout == 2)) l->col = l->vcol = C_DIM;     /* no effect at present */
+}
+static void stretchHint(float eh, float ev) {                    /* own V-FOV that does not match H */
+    float h, v, u, d;
+    MLine* l;
+    if (ev < 1.0f) return;
+    fovOf(eh, ev, &h, &v); u = vFromH(h, camAspect()); d = v - u;
+    if (d < 1.0f && d > -1.0f) return;
+    g_rowC++;
+    l = pageLine(C_ORANGE, ACT_NONE);
+    s_cpy(l->txt, d > 0 ? TR("Bild ist senkrecht gestaucht", "Image is squeezed vertically") : TR("Bild ist senkrecht gestreckt", "Image is stretched vertically")); s_cat(l->txt, TR(", unverzerrt waere V-FOV ", ", undistorted would be V-FOV ")); catDeg(l->txt, u, "");
+}
+static void buildMenu(void) {
+    int i, sel = -1, hov = hitLine(), hovPane = -1, hovAct = ACT_NONE;     /* hit test on the lines of the last frame */
+    MLine* l;
+    if (hov >= 0) { hovPane = g_ln[hov].pane; hovAct = g_ln[hov].act; }
+    g_nl = 0;
+    s_cpy(addL(PN_FULL, 0, C_YELLOW, ACT_NONE)->txt, TR("WILL ROCK GRAFIKMOD v" VERSION, "WILL ROCK GRAPHICS MOD v" VERSION));
+    l = addL(PN_FULL, 1, C_LIGHT, ACT_NONE); l->kcol = C_LIGHT;
+    s_cpy(l->txt, g_info1); clip(l->txt, MENU_COLS - 14); catSize(l->key, g_surfW, g_surfH);
+    for (i = 0; i < NPAGE; i++) {                                /* categories with the number of changed settings */
+        int n = pageChanged(i);
+        l = addL(PN_SIDE, i, g_page == i ? C_WHITE : C_LIGHT, ACT_CAT + i);
+        s_cpy(l->txt, g_pageName[g_lang][i]);
+        if (n) { s_dec(l->key, n); l->kcol = C_GREEN; }
+    }
+    g_rowC = 0;
+    s_cpy(pageLine(C_YELLOW, ACT_NONE)->txt, g_pageName[g_lang][g_page]);
+    for (i = 0; i < M_COUNT; i++) if (g_items[i].page == g_page) addItemLine(i);
+    if (g_page == PG_FOV) stretchHint(g_fovH, g_fovV);
+    else if (g_page == PG_GMENU && menuFovOn()) stretchHint(g_fovMH, g_fovMV);
+    else if (g_page == PG_DISPLAY) {
+        if (winChanged()) { g_rowC++; s_cpy(pageLine(C_ORANGE, ACT_NONE)->txt, TR("Gespeichert - gilt nach einem Neustart des Spiels", "Saved - restart the game to use the new window settings")); }
+    } else if (g_page == PG_SETUP) for (i = 0; i < NKEYHELP; i++) {
+        if (!g_keyHelp[g_lang][i][0]) { headLine(g_keyHelp[g_lang][i][1]); continue; }
+        l = pageLine(C_LIGHT, ACT_NONE); s_cpy(l->txt, g_keyHelp[g_lang][i][0]); s_cpy(l->val, g_keyHelp[g_lang][i][1]);
+    }
+    /* selection: follows the mouse when it moves, otherwise it stays; a new page starts on its first line */
+    if (g_curX != g_selX || g_curY != g_selY) {
+        g_selX = g_curX; g_selY = g_curY;
+        if (hovPane == PN_PAGE && g_drag < 0 && g_items[hovAct].page == g_page) setSel(hovAct);
+    }
+    for (i = 0; i < g_nl; i++) {
+        if (g_ln[i].act == ACT_NONE) continue;
+        if (g_ln[i].pane == PN_SIDE && hovPane == PN_SIDE && g_ln[i].act == hovAct) g_ln[i].col = C_YELLOW;
+        if (g_ln[i].pane == PN_PAGE && g_ln[i].act == g_sel) sel = i;
+    }
+    for (i = 0; i < g_nl && sel < 0; i++) if (g_ln[i].pane == PN_PAGE && g_ln[i].act != ACT_NONE) sel = i;
+    if (sel >= 0) { if (g_ln[sel].act != g_sel) setSel(g_ln[sel].act); g_ln[sel].col = C_YELLOW; }
+    /* help for the selected line + keys */
+    if (sel >= 0) { l = addL(PN_FULL, MENU_ROWS - 2, 0x0080FFFF, ACT_NONE); s_cpy(l->txt, itemHelp(g_sel)); if (noteOn()) { s_cpy(l->txt, g_note); l->col = g_noteBad ? C_ORANGE : C_GREEN; } }
+    s_cpy(addL(PN_FULL, MENU_ROWS - 1, C_GREY, ACT_NONE)->txt, 
+          TR("Pfeile + Enter  |  Bild auf/ab = Kategorie  |  Entf = Standard  |  L = English  |  Esc = zu",
+             "Arrows + Enter  |  Page Up/Down = category  |  Del = default  |  L = Deutsch  |  Esc = close"));
+}
+
+/* ---- drawing ---- */
+/* text pieces of a line: k = 0 name, 1 value, 2 right-aligned column; returns the text column, -1 = nothing to draw */
+static int lineSeg(const MLine* l, int k, const char** s, u32* c) {
+    int right = l->pane == PN_SIDE ? SB_COL + SB_LEN : PG_COL + PG_LEN;
+    *s = k == 0 ? l->txt : k == 1 ? l->val : l->key;
+    *c = k == 0 ? l->col : k == 1 ? l->vcol : l->kcol;
+    if (!(*s)[0]) return -1;
+    if (k == 0) return l->pane == PN_PAGE ? PG_COL : SB_COL;
+    if (k == 1) return l->sl ? SLV_COL : VAL_COL;
+    return right - s_len(*s);
+}
+/* panel size, position and click areas; cw/rowH = character cell, pad = border, gap = space above and below the page area */
+typedef struct { int x, y, w, h, x0, body, foot; } Panel;
+static void layout(int cw, int rowH, int pad, int gap, Panel* q) {
+    int i;
+    g_rowH = rowH;
+    q->w = MENU_COLS * cw + 2 * pad; q->h = MENU_ROWS * rowH + 2 * gap + 2 * pad;
+    q->x = (g_surfW - q->w) / 2; q->y = (g_surfH - q->h) / 2;
+    if (q->x < 0) q->x = 0;
+    if (q->y < 0) q->y = 0;
+    q->x0 = q->x + pad;
+    q->body = q->y + pad + 2 * rowH + gap;
+    q->foot = q->body + MENU_BODY * rowH + gap;
+    for (i = 0; i < g_nl; i++) {
+        MLine* l = &g_ln[i];
+        l->y = l->pane != PN_FULL ? q->body + l->row * rowH : l->row < 2 ? q->y + pad + l->row * rowH : q->foot + (l->row - (MENU_ROWS - 2)) * rowH;
+        l->x0 = l->pane == PN_PAGE ? q->x0 + (PG_COL - 1) * cw : q->x;
+        l->x1 = l->pane == PN_SIDE ? q->x0 + (PG_COL - 2) * cw : q->x + q->w;
+    }
+    g_barX0 = q->x0 + VAL_COL * cw; g_barX1 = g_barX0 + (SL_LEN - 1) * cw;
+    g_nLinesDrawn = g_nl;
+}
+static void bvQuad(int x0, int y0, int x1, int y1, u32 c) { addQuad(g_bv, &g_nbv, MAXBV, (float)x0, (float)y0, (float)x1, (float)y1, c); }
+static void menuGeometry(const Panel* q) {
+    int i, k, cw = g_cwBig, px = g_bigPx, th = px / 12, gap = px / 2, right = q->x0 + (PG_COL + PG_LEN) * cw, sx = q->x0 + (PG_COL - 2) * cw;
+    const char* s; u32 c;
+    if (th < 1) th = 1;
+    bvQuad(q->x, q->y, q->x + q->w, q->y + q->h, 0xE6101820);
+    bvQuad(q->x, q->y, q->x + q->w, q->y + 2 * th, 0xFFE0A030);
+    bvQuad(q->x, q->body - gap / 2, sx, q->foot - gap / 2, 0x90060A10);
+    bvQuad(q->x, q->body - gap / 2 - th, q->x + q->w, q->body - gap / 2, 0xFF405870);
+    bvQuad(q->x, q->foot - gap / 2, q->x + q->w, q->foot - gap / 2 + th, 0xFF405870);
+    for (i = 0; i < g_nl; i++) {
+        MLine* l = &g_ln[i];
+        int yc = l->y + g_rowH / 2;
+        if (l->pane == PN_SIDE && l->act == ACT_CAT + g_page) {
+            bvQuad(q->x, l->y, sx, l->y + g_rowH, 0xFF2C4A66);
+            bvQuad(q->x, l->y, q->x + 3 * th, l->y + g_rowH, 0xFFE0A030);
+        }
+        if (l->pane == PN_PAGE && l->act != ACT_NONE && l->act == g_sel) bvQuad(l->x0, l->y, right + cw / 2, l->y + g_rowH, 0xFF263E56);
+        if (l->head) bvQuad(q->x0 + (PG_COL + s_len(l->txt) + 1) * cw, yc, right, yc + th, 0xFF405870);
+        if (l->sl) {                                             /* slider: track, fill, knob */
+            int xk = g_barX0 + (int)((float)(g_barX1 - g_barX0) * l->frac + 0.5f), h = px / 7, kw = px / 5, kh = px * 2 / 5, dim = l->vcol == C_DIM;
+            bvQuad(g_barX0, yc - h, g_barX1, yc + h, 0xFF505860);
+            bvQuad(g_barX0, yc - h, xk, yc + h, g_drag == l->act ? 0xFFFFD040 : dim ? 0xFF406848 : 0xFF30C050);
+            bvQuad(xk - kw, yc - kh, xk + kw, yc + kh, dim ? 0xFF909090 : 0xFFFFFFFF);
+        }
+    }
+    g_bigText = 1;
+    for (i = 0; i < g_nl; i++) for (k = 0; k < 3; k++) {
+        int col = lineSeg(&g_ln[i], k, &s, &c);
+        if (col >= 0) qTextS((float)(q->x0 + col * cw), (float)g_ln[i].y, s, c);
+    }
+    g_bigText = 0;
+}
+static void cursorGeometry(void) {                               /* white arrow with a dark edge, grows with the menu font */
+    static const u8 pt[9][2] = { { 0, 0 }, { 12, 12 }, { 0, 17 }, { 4, 12 }, { 7, 12 }, { 10, 19 }, { 4, 12 }, { 10, 19 }, { 7, 20 } };
+    static const signed char of[5][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { 0, 0 } };
+    float f = g_bigPx > 17 ? (float)g_bigPx / 17.0f : 1.0f;
+    int j, k;
+    for (j = 0; j < 5; j++) for (k = 0; k < 9; k++) {
+        Vtx* v = &g_cv[g_ncv++];
+        v->x = (float)(g_curX + of[j][0]) + f * pt[k][0]; v->y = (float)(g_curY + of[j][1]) + f * pt[k][1];
+        v->z = 0; v->rhw = 1; v->c = j < 4 ? 0xFF000000 : 0xFFFFFFFF;
+    }
 }
 
 /* ---------------- per-frame text of the info line ---------------- */
-static char g_info1[128], g_info2[128];
 static u32  g_fpsShown;
 static void infoUpdate(void) {
     static u32 frame, fpsCount, qf[2], qLast[2];
@@ -1724,170 +2537,12 @@ static void infoUpdate(void) {
         s_cat(g_info1, "   H-FOV "); s_flt1(n, h); s_cat(g_info1, n); s_cat(g_info1, "  V-FOV "); s_flt1(n, v); s_cat(g_info1, n);
     }
     s_cpy(g_info2, "H-FOV ");
-    if (g_fovH > 1.0f) { s_dec(n, (int)(g_fovH + 0.5f)); s_cat(g_info2, n); } else s_cat(g_info2, "default");
+    if (g_fovH > 1.0f) { s_dec(n, (int)(g_fovH + 0.5f)); s_cat(g_info2, n); } else s_cat(g_info2, TR("Standard", "default"));
     s_cat(g_info2, "   V-FOV ");
-    if (g_fovV > 1.0f) { s_dec(n, (int)(g_fovV + 0.5f)); s_cat(g_info2, n); s_cat(g_info2, " (stretched)"); } else s_cat(g_info2, "auto");
-    s_cat(g_info2, "   FPS limit ");
-    if (g_fpsLim > 0.5f) { s_dec(n, (int)(g_fpsLim + 0.5f)); s_cat(g_info2, n); } else s_cat(g_info2, "off");
-    s_cat(g_info2, "   F6 menu   F12 info line");
-}
-
-static void sliderGeometry(int item, float frac, int active) {
-    float y = (float)g_rowY[item] + 11.0f, x0 = (float)g_barX, x1 = x0 + SL_W, xk;
-    if (frac < 0) frac = 0;
-    if (frac > 1) frac = 1;
-    xk = x0 + (x1 - x0) * frac;
-    addQuad(g_bv, &g_nbv, MAXBV, x0, y - 2, x1, y + 2, 0xFF505860);
-    addQuad(g_bv, &g_nbv, MAXBV, x0, y - 2, xk, y + 2, active ? 0xFFFFD040 : 0xFF30C050);
-    addQuad(g_bv, &g_nbv, MAXBV, xk - 3, y - 7, xk + 3, y + 7, 0xFFFFFFFF);
-}
-static void button(int* r, int x, int y, const char* label, int hover) {
-    int w = s_len(label) * g_cw + 12;
-    r[0] = x; r[1] = y + 1; r[2] = x + w; r[3] = y + g_rowH - 2;
-    addQuad(g_bv, &g_nbv, MAXBV, (float)r[0], (float)r[1], (float)r[2], (float)r[3], hover ? 0xFF606878 : 0xFF3A4048);
-    qTextS((float)(x + 6), (float)(y + 3), label, 0x00FFFFFF);
-}
-static void cursorGeometry(void) {
-    float x = (float)g_curX, y = (float)g_curY;
-    Vtx* v = g_cv; int k;
-    v[0].x = x;     v[0].y = y;      v[1].x = x + 12; v[1].y = y + 12; v[2].x = x;      v[2].y = y + 17;
-    v[3].x = x + 4; v[3].y = y + 12; v[4].x = x + 7;  v[4].y = y + 12; v[5].x = x + 10; v[5].y = y + 19;
-    v[6].x = x + 4; v[6].y = y + 12; v[7].x = x + 10; v[7].y = y + 19; v[8].x = x + 7;  v[8].y = y + 20;
-    for (k = 0; k < 9; k++) { v[k].z = 0; v[k].rhw = 1; v[k].c = 0xFFFFFFFF; }
-    g_ncv = 9;
-}
-
-static void menuGeometry(void) {
-    char t[96], n[24];
-    float h = 108, v = 60;
-    int i, hov = g_menu ? hitRow() : -1, x;
-    camFov(&h, &v);
-    g_panW = 14 * g_cw + SL_W + 40 * g_cw + 40;
-    g_panX = 8; g_panY = g_vram ? 8 + 2 * 18 + 16 : 8;
-    { int vis = 0; for (i = 0; i < MI_COUNT; i++) g_rowY[i] = rowVisible(i) ? g_panY + 8 + (vis++) * g_rowH : -10000; g_nVisRows = vis; }
-    g_barX = g_panX + 12 + 14 * g_cw;
-    addQuad(g_bv, &g_nbv, MAXBV, (float)g_panX, (float)g_panY, (float)(g_panX + g_panW), (float)(g_panY + 16 + g_nVisRows * g_rowH), 0xD0101820);
-    for (i = 0; i < MI_COUNT; i++) if (isHeaderRow(i) && g_rowY[i] > -1000) {      /* section headers with a rule */
-        static const char* hd[5] = { "FIELD OF VIEW (FOV)", "FRAME RATE", "HUD", "TEXT", "MISC" };
-        int k = i == MI_SEC_FOV ? 0 : i == MI_SEC_FPS ? 1 : i == MI_SEC_HUD ? 2 : i == MI_SEC_TXT ? 3 : 4;
-        float ly = (float)g_rowY[i] + (float)g_rowH * 0.5f + 1.0f, tx = (float)(g_panX + 12 + (s_len(hd[k]) + 1) * g_cw);
-        qTextS((float)(g_panX + 12), (float)(g_rowY[i] + 3), hd[k], 0x0040C0FF);
-        addQuad(g_bv, &g_nbv, MAXBV, tx, ly, (float)(g_panX + g_panW - 12), ly + 1, 0x80406080);
-    }
-    if (hov > 0 && !isButtonRow(hov) && !isHeaderRow(hov)) addQuad(g_bv, &g_nbv, MAXBV, (float)g_panX + 2, (float)g_rowY[hov], (float)(g_panX + g_panW - 2), (float)(g_rowY[hov] + g_rowH), 0x40FFFFFF);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TITLE] + 3), "GRAPHICS MOD v" VERSION "      F6 close  |  right click on slider = default", 0x0000FFFF);
-    /* H-FOV */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HFOV] + 3), "H-FOV", 0x00FFFFFF);
-    sliderGeometry(MI_HFOV, ((g_fovH > 1 ? g_fovH : h) - 60.0f) / 90.0f, g_drag == MI_HFOV);
-    if (g_fovH > 1) { s_dec(t, (int)(g_fovH + 0.5f)); s_cat(t, " deg"); } else { s_cpy(t, "default ("); s_dec(n, (int)(h + 0.5f)); s_cat(t, n); s_cat(t, ")"); }
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_HFOV] + 3), t, g_fovH > 1 ? 0x0000FF00 : 0x00C0C0C0);
-    /* V-FOV */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_VFOV] + 3), "V-FOV", 0x00FFFFFF);
-    sliderGeometry(MI_VFOV, ((g_fovV > 1 ? g_fovV : v) - 30.0f) / 100.0f, g_drag == MI_VFOV);
-    if (g_fovV > 1) { s_dec(t, (int)(g_fovV + 0.5f)); s_cat(t, " deg (stretched)"); } else { s_cpy(t, "auto ("); s_dec(n, (int)(v + 0.5f)); s_cat(t, n); s_cat(t, ")"); }
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_VFOV] + 3), t, g_fovV > 1 ? 0x0060C0FF : 0x00C0C0C0);
-    /* both */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_BOTH] + 3), "H + V", 0x00FFFFFF);
-    x = g_barX;
-    button(g_btnMinus, x, g_rowY[MI_BOTH], "- smaller", g_menu && inRect(g_btnMinus)); x = g_btnMinus[2] + 8;
-    button(g_btnPlus, x, g_rowY[MI_BOTH], "+ larger", g_menu && inRect(g_btnPlus)); x = g_btnPlus[2] + 8;
-    s_cpy(t, "Step "); s_dec(n, (int)g_bothStep); s_cat(t, n); s_cat(t, " deg");
-    button(g_btnStep, x, g_rowY[MI_BOTH], t, g_menu && inRect(g_btnStep)); x = g_btnStep[2] + 8;
-    button(g_btnLink, x, g_rowY[MI_BOTH], g_fovLink ? "Link: ON" : "Link: off", g_menu && inRect(g_btnLink));
-    if (g_fovLink) addQuad(g_bv, &g_nbv, MAXBV, (float)g_btnLink[0], (float)g_btnLink[3] - 2, (float)g_btnLink[2], (float)g_btnLink[3], 0xFF30C050);
-    qTextS((float)(g_btnLink[2] + 10), (float)(g_rowY[MI_BOTH] + 3), g_fovLink ? "H+V sliders together" : "keeps ratio", 0x00A0A0A0);
-    /* FOV presets */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_FOVPRE] + 3), "Presets", 0x00FFFFFF);
-    x = g_barX;
-    for (i = 0; i < 5; i++) {
-        int on = g_fovPre[i] ? (g_fovH > 1 && (int)(g_fovH + 0.5f) == g_fovPre[i] && g_fovV < 1) : (g_fovH < 1 && g_fovV < 1);
-        if (g_fovPre[i]) { s_dec(t, g_fovPre[i]); s_cat(t, " deg"); } else s_cpy(t, "Default");
-        button(g_btnPre[i], x, g_rowY[MI_FOVPRE], t, g_menu && inRect(g_btnPre[i]));
-        if (on) addQuad(g_bv, &g_nbv, MAXBV, (float)g_btnPre[i][0], (float)g_btnPre[i][3] - 2, (float)g_btnPre[i][2], (float)g_btnPre[i][3], 0xFF30C050);
-        x = g_btnPre[i][2] + 8;
-    }
-    /* menu FOV (v0.26) */
-    {
-        int im = inMenu();
-        qTextS((float)(g_panX + 12), (float)(g_rowY[MI_MFOVH] + 3), "Menu H-FOV", 0x00FFFFFF);
-        sliderGeometry(MI_MFOVH, ((g_fovMH > 1 ? g_fovMH : (g_fovH > 1 ? g_fovH : h)) - 60.0f) / 90.0f, g_drag == MI_MFOVH);
-        if (g_fovMH > 1) { s_dec(t, (int)(g_fovMH + 0.5f)); s_cat(t, " deg"); } else s_cpy(t, menuFovOn() ? "default" : "same as game");
-        s_cat(t, im ? "   (in menu now)" : "   (for main/pause menu)");
-        qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_MFOVH] + 3), t, g_fovMH > 1 ? 0x0000FF00 : 0x00C0C0C0);
-        qTextS((float)(g_panX + 12), (float)(g_rowY[MI_MFOVV] + 3), "Menu V-FOV", 0x00FFFFFF);
-        sliderGeometry(MI_MFOVV, ((g_fovMV > 1 ? g_fovMV : v) - 30.0f) / 100.0f, g_drag == MI_MFOVV);
-        if (g_fovMV > 1) { s_dec(t, (int)(g_fovMV + 0.5f)); s_cat(t, " deg (stretched)"); } else s_cpy(t, menuFovOn() ? "auto" : "same as game");
-        qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_MFOVV] + 3), t, g_fovMV > 1 ? 0x0060C0FF : 0x00C0C0C0);
-    }
-    /* FPS limit */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_FPS] + 3), "FPS limit", 0x00FFFFFF);
-    sliderGeometry(MI_FPS, g_fpsLim / 240.0f, g_drag == MI_FPS);
-    if (g_fpsLim > 0.5f) { s_dec(t, (int)(g_fpsLim + 0.5f)); s_cat(t, " FPS"); } else s_cpy(t, "off (unlimited)");
-    s_cat(t, "   now "); s_dec(n, (int)g_fpsShown); s_cat(t, n);
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_FPS] + 3), t, g_fpsLim > 0.5f ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_FPSPRE] + 3), "Presets", 0x00FFFFFF);
-    x = g_barX;
-    for (i = 0; i < 7; i++) {
-        if (g_fpsPre[i]) s_dec(t, g_fpsPre[i]); else s_cpy(t, "Off");
-        button(g_btnFps[i], x, g_rowY[MI_FPSPRE], t, g_menu && inRect(g_btnFps[i]));
-        if ((int)(g_fpsLim + 0.5f) == g_fpsPre[i]) addQuad(g_bv, &g_nbv, MAXBV, (float)g_btnFps[i][0], (float)g_btnFps[i][3] - 2, (float)g_btnFps[i][2], (float)g_btnFps[i][3], 0xFF30C050);
-        x = g_btnFps[i][2] + 8;
-    }
-    qTextS((float)(x + 6), (float)(g_rowY[MI_FPSPRE] + 3), "Num/ = next step", 0x00A0A0A0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDALL] + 3), "Size", 0x00FFFFFF);
-    sliderGeometry(MI_HUDALL, (g_hudAll - 0.5f) / 2.5f, g_drag == MI_HUDALL);
-    s_flt1(n, g_hudAll); s_cpy(t, n); s_cat(t, g_hudAdv ? "x  (drag = set all elements equal)" : "x  (all elements)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_HUDALL] + 3), t, g_hudAll > 1.001f || g_hudAll < 0.999f ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDADV] + 3), g_hudAdv ? "[-] Advanced: single elements (ON)" : "[+] Advanced: single elements",
-           g_hudAdv ? 0x0000FF00 : 0x00FFFFFF);
-    if (g_hudAdv) for (i = 0; i < NHUD; i++) {
-        int it = MI_HUD0 + i;
-        HudNode* hn = &g_hud[i];
-        s_cpy(t, "   "); s_cat(t, g_hudLabel[i]);
-        qTextS((float)(g_panX + 12), (float)(g_rowY[it] + 3), t, 0x00FFFFFF);
-        sliderGeometry(it, (g_hudScale[i] - 0.5f) / 2.5f, g_drag == it);
-        s_flt1(n, g_hudScale[i]); s_cpy(t, n); s_cat(t, "x");
-        s_cat(t, !hn->node ? "  (not found yet)" : "");
-        qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[it] + 3), t, g_hudScale[i] > 1.001f || g_hudScale[i] < 0.999f ? 0x0000FF00 : 0x00C0C0C0);
-    }
-    /* HUD layout presets + edge distance */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDLAY] + 3), "Layout", 0x00FFFFFF);
-    x = g_barX;
-    for (i = 0; i < 4; i++) {
-        button(g_btnLay[i], x, g_rowY[MI_HUDLAY], g_layoutName[i], g_menu && inRect(g_btnLay[i]));
-        if (g_hudLayout == i) addQuad(g_bv, &g_nbv, MAXBV, (float)g_btnLay[i][0], (float)g_btnLay[i][3] - 2, (float)g_btnLay[i][2], (float)g_btnLay[i][3], 0xFF30C050);
-        x = g_btnLay[i][2] + 8;
-    }
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDRX] + 3), "Margin X", 0x00FFFFFF);
-    sliderGeometry(MI_HUDRX, (g_hudMarginX + 20.0f) / 320.0f, g_drag == MI_HUDRX);
-    s_dec(t, (int)g_hudMarginX); s_cat(t, g_hudLayout == 2 ? "  (no effect when centered)" : "  (distance to side edge)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_HUDRX] + 3), t, g_hudMarginX != 0 ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDRY] + 3), "Margin Y", 0x00FFFFFF);
-    sliderGeometry(MI_HUDRY, (g_hudMarginY + 20.0f) / 320.0f, g_drag == MI_HUDRY);
-    s_dec(t, (int)g_hudMarginY); s_cat(t, "  (distance to top/bottom edge)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_HUDRY] + 3), t, g_hudMarginY != 0 ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_HUDRESET] + 3), " >  Reset HUD (size, layout, margins)", 0x00FFFFFF);
-    /* texts (v0.24) */
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TXTSUB] + 3), "Subtitles", 0x00FFFFFF);
-    sliderGeometry(MI_TXTSUB, (g_txtSub - 0.5f) / 2.5f, g_drag == MI_TXTSUB);
-    s_flt1(n, g_txtSub); s_cpy(t, n); s_cat(t, "x  (subtitles / messages)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_TXTSUB] + 3), t, g_txtSub != 1.0f ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TXTSUBX] + 3), "  Pos. X", 0x00FFFFFF);
-    sliderGeometry(MI_TXTSUBX, (g_txtSubX + 300.0f) / 600.0f, g_drag == MI_TXTSUBX);
-    s_dec(t, (int)g_txtSubX); s_cat(t, "  (- left / + right)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_TXTSUBX] + 3), t, g_txtSubX != 0 ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TXTSUBY] + 3), "  Pos. Y", 0x00FFFFFF);
-    sliderGeometry(MI_TXTSUBY, (g_txtSubY + 300.0f) / 600.0f, g_drag == MI_TXTSUBY);
-    s_dec(t, (int)g_txtSubY); s_cat(t, "  (- up / + down)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_TXTSUBY] + 3), t, g_txtSubY != 0 ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TXTMENU] + 3), "Menu font", 0x00FFFFFF);
-    sliderGeometry(MI_TXTMENU, (g_txtMenu - 0.5f) / 2.5f, g_drag == MI_TXTMENU);
-    s_flt1(n, g_txtMenu); s_cpy(t, n); s_cat(t, "x  (game menus, loading screen)");
-    qTextS((float)(g_barX + SL_W + 14), (float)(g_rowY[MI_TXTMENU] + 3), t, g_txtMenu != 1.0f ? 0x0000FF00 : 0x00C0C0C0);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_TXTRESET] + 3), " >  Reset texts", 0x00FFFFFF);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_INFO] + 3), g_vram ? "[X] Info line top left (F12)" : "[ ] Info line top left (F12)", g_vram ? 0x0000FF00 : 0x00FFFFFF);
-    qTextS((float)(g_panX + 12), (float)(g_rowY[MI_CLOSE] + 3), " >  Close (F6)", 0x00FFFFFF);
-    if (g_menu) cursorGeometry();
+    if (g_fovV > 1.0f) { s_dec(n, (int)(g_fovV + 0.5f)); s_cat(g_info2, n); s_cat(g_info2, TR(" (verzerrt)", " (stretched)")); } else s_cat(g_info2, "auto");
+    s_cat(g_info2, TR("   FPS-Limit ", "   FPS limit "));
+    if (g_fpsLim > 0.5f) { s_dec(n, (int)(g_fpsLim + 0.5f)); s_cat(g_info2, n); } else s_cat(g_info2, TR("aus", "off"));
+    s_cat(g_info2, TR("   F6 Menue   F12 Info-Zeile", "   F6 menu   F12 info line"));
 }
 
 /* fallback without a D3D device / font texture: the v0.7 GDI line in a system-memory surface */
@@ -1922,26 +2577,37 @@ static void overlayFrame(void* back) {
     g_subBotPrev = g_subBotCur; g_subBotCur = 0.0f;
     if (g_lastMenu >= 0 && inMenu() != g_lastMenu && (menuFovOn() || g_lastMenu != inMenu())) fovRebuild();   /* v0.26: menu <-> game */      /* v0.25: subtitle block bottom of the frame just drawn */
     infoUpdate();
+    shotTick();
     if (g_menu) menuInput();
     hudApply();
-    if (!g_vram && !g_menu) return;
+    if (!g_vram && !g_menu && !noteOn()) return;
     dev = gameDevice();
+    if (g_menu || !g_bigPx) g_bigWant = menuPx();
     if (dev) buildFont();
     g_nbv = g_nqv = g_ncv = 0;
     if (dev && g_fontTex) {
+        Panel q;
+        if (g_menu) { buildMenu(); layout(g_cwBig, g_bigPx + g_bigPx / 8, g_bigPx * 2 / 3, g_bigPx / 2, &q); }
         if (g_vram) {
             int w1 = s_len(g_info1), w2 = s_len(g_info2), w = (w1 > w2 ? w1 : w2) * g_cw + 16;
-            addQuad(g_bv, &g_nbv, MAXBV, 8, 8, (float)(8 + w), 8 + 2 * 18 + 6, 0xC0101010);
-            qTextS(14, 11, g_info1, 0x0080FFFF);
-            qTextS(14, 29, g_info2, 0x00C0C0C0);
+            if (!g_menu || q.x >= 8 + w || q.y >= 8 + 2 * 18 + 6) {      /* small screen: the menu covers it (same text in its status line) */
+                addQuad(g_bv, &g_nbv, MAXBV, 8, 8, (float)(8 + w), 8 + 2 * 18 + 6, 0xC0101010);
+                qTextS(14, 11, g_info1, 0x0080FFFF);
+                qTextS(14, 29, g_info2, 0x00C0C0C0);
+            }
         }
-        if (g_menu) menuGeometry();
-        if (d3dFlush(dev)) return;
+        if (!g_menu && noteOn()) {                             /* open menu: shown in its help line */
+            float y0 = g_vram ? 56.0f : 8.0f;
+            addQuad(g_bv, &g_nbv, MAXBV, 8, y0, (float)(8 + s_len(g_note) * g_cw + 16), y0 + 24, 0xC0101010);
+            qTextS(14, y0 + 3, g_note, g_noteBad ? C_ORANGE : C_GREEN);
+        }
+        if (g_menu) { menuGeometry(&q); cursorGeometry(); }
+        if (d3dFlush(dev)) { g_menuVis = g_menu; return; }
     }
+    g_menuVis = 0;                                         /* menu not on screen: mouse and keys stay with the game */
     if (g_vram) infoDrawGdi(back);                        /* fallback */
 }
 
-/* keys: F6 menu, F12 info line, Ins/Home/Del = H-FOV, with Shift = V-FOV, with Ctrl = both */
 /* ---------------- FPS limit (same method as the trainer up to v2.8) ----------------
    called once per present: QPC deadline, Sleep(1) while more than 2 ms remain, then a short busy wait;
    timer resolution 1 ms (winmm timeBeginPeriod, loaded dynamically) */
@@ -1975,33 +2641,30 @@ static void fpsSave(void) {
     WritePrivateProfileStringA("Graphics", "FPSLimit", v, g_iniPath);
     g_ovRefresh = 1;
 }
+/* keys: F6 menu, F9 screenshot, F12 info line, Num/ FPS limit, Ins/Home/Del = H-FOV, with Shift = V-FOV, with Ctrl = both */
 static void fovKeys(void) {
-    static int prevF12, prevF6, held[3];
+    static int prevF12, prevF6, prevF9, prevDiv, held[3];
     static const int vk[3] = { 0x2D /*Ins*/, 0x24 /*Home*/, 0x2E /*Del*/ };
     int focus = g_hwnd && GetForegroundWindow() == g_hwnd, i, d;
     int shift = (GetAsyncKeyState(0x10) & 0x8000) != 0, ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
     d = (GetAsyncKeyState(0x7B /*F12*/) & 0x8000) != 0;
-    if (d && !prevF12 && focus) g_vram ^= 1;
+    if (d && !prevF12 && focus) infoToggle();
     prevF12 = d;
     d = (GetAsyncKeyState(0x75 /*F6*/) & 0x8000) != 0;
-    if (d && !prevF6 && focus) {
-        g_menu ^= 1; g_drag = -1;
-        if (g_menu) { g_curX = g_surfW / 3; g_curY = 200; if (g_diState < 0) logS("Menu opened without mouse hook"); }
-    }
+    if (d && !prevF6 && focus) menuOpen(!g_menu);
     prevF6 = d;
-    {   /* Num/ steps through the FPS presets (was the trainer's key) */
-        static int prevDiv;
-        d = (GetAsyncKeyState(0x6F) & 0x8000) != 0;
-        if (d && !prevDiv && focus) {
-            int k;
-            for (k = 0; k < 7; k++) if ((float)g_fpsPre[k] > g_fpsLim + 0.5f) break;
-            g_fpsLim = (float)g_fpsPre[k < 7 ? k : 0]; fpsSave();
-        }
-        prevDiv = d;
-    }
+    d = (GetAsyncKeyState(0x78 /*F9*/) & 0x8000) != 0;
+    if (d && !prevF9 && focus && !keyDown(0x12)) g_shotReq = shift ? 2 : 1;      /* Alt+F9 belongs to the graphics driver's recorder */
+    prevF9 = d;
+    if (g_escHold) { if (keyDown(0x1B)) g_escHold = 3; else g_escHold--; }
+    if (g_menu && focus) navTick();
+    d = (GetAsyncKeyState(0x6F) & 0x8000) != 0;                      /* Num/ steps through the FPS presets (was the trainer's key) */
+    if (d && !prevDiv && focus) itemStep(M_FPSPRE, 1);
+    prevDiv = d;
     for (i = 0; i < 3; i++) {
         d = focus && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
         if (!d) { held[i] = 0; continue; }
+        if (i == 2 && g_menu && !shift && !ctrl) continue;                          /* open menu: Del = default of the selected line */
         held[i]++;
         if (held[i] != 1 && (i == 2 || held[i] < 20 || (held[i] % 3))) continue;   /* auto-repeat after 20 frames */
         if (ctrl) { if (i == 2) { g_fovH = 0; g_fovV = 0; } else fovStepBoth(i == 0 ? -g_bothStep : g_bothStep); }
@@ -2012,9 +2675,8 @@ static void fovKeys(void) {
 }
 
 /* the game presents with BltFast(primary, x, y, backbuffer) (0x4BBC55): turn it into a stretching Blt */
-static HRESULT WINAPI h_BltFast(void* This, u32 x, u32 y, void* src, int* sr, u32 tr) {
+static HRESULT presentFast(void* This, u32 x, u32 y, void* src, int* sr, u32 tr) {
     int r[4];
-    if (This == g_primary && src) { fovKeys(); overlayFrame(src); fpsLimit(); }
     if (This == g_primary && src && g_winW && (g_winW != g_gameW || g_winH != g_gameH) && clientScreenRect(r)) {
         static int logged;
         if (!logged++) {
@@ -2025,6 +2687,16 @@ static HRESULT WINAPI h_BltFast(void* This, u32 x, u32 y, void* src, int* sr, u3
         return o_Blt(This, r, src, sr, 0x01000000 /*DDBLT_WAIT*/, NULL);
     }
     return o_BltFast(This, x, y, src, sr, tr);
+}
+static HRESULT WINAPI h_BltFast(void* This, u32 x, u32 y, void* src, int* sr, u32 tr) {
+    HRESULT hr;
+    if (This != g_primary || !src) return presentFast(This, x, y, src, sr, tr);
+    fovKeys();
+    if (g_shotReq == 2) shotTake(src);                         /* nothing drawn on top yet */
+    overlayFrame(src); fpsLimit();
+    hr = presentFast(This, x, y, src, sr, tr);                 /* the trainer draws in here (its hook lies below this one) */
+    if (g_shotReq == 1) shotTake(src);
+    return hr;
 }
 static HRESULT WINAPI h_Blt(void* This, int* dst, void* src, int* srcRect, u32 flags, void* fx) {
     if (This == g_primary && src && g_hwnd && g_winW && (g_winW != g_gameW || g_winH != g_gameH)) {
