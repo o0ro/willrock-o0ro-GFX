@@ -71,6 +71,12 @@ sh build.sh
 
 The result is `build/dsound.dll`.
 
----
+## License
 
-Unofficial fan project, not connected to the developer or publisher of Will Rock. No game files are included.
+© 2026 [**o0ro**](https://github.com/o0ro) – [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+- You may share and modify this work **with credit to [o0ro](https://github.com/o0ro)** and a link to this repository.
+- **No commercial use.**
+- Modified versions must use the same license.
+
+"Will Rock" and all game files belong to their respective owners. This repository contains no original game files.
