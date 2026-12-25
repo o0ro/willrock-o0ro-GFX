@@ -1,5 +1,14 @@
 /*
  * Will Rock Graphics Mod (wrgfx) - dsound.dll proxy
+ * v0.35: frame time display (Ctrl+F12, page "Display", FrameGraph*): FPS, average, 1% and 0.1% low, longest frame and a running
+ *        graph of the frame times; four corners, two sizes
+ * v0.34: anisotropic texture filter 2x-16x (Anisotropy; the game never sets the level, so its own filter stays at 1x),
+ *        brightness of the game picture only (Gamma, the monitor is left alone), own crosshair (Crosshair*, new menu page).
+ *        Brightness and own crosshair are part of the game picture, so Shift+F9 has them too. The game's own crosshair is
+ *        hidden while another one (or none) is chosen: own bit in its lock mask 0x98EAB0.
+ *        Photo mode (Shift+F12, new menu page, Photo*): the game stands still, free camera with WASD and mouse, without
+ *        weapon, HUD and crosshair, F9 = picture, Esc = end. World render 0x51BA50 and UI draw 0x51A620 are wrapped, the
+ *        game gets no input meanwhile. Export wrgfx_photo: 1 while it runs (asked by the trainer)
  * v0.33: screenshots as PNG in <game>\screenshots: F9 = as on screen (menu, info line and trainer display included),
  *        Shift+F9 = game picture only; also on the settings page. Saved in an own thread with Windows GDI+
  * v0.32: F6 menu and info line in English or German: line "Language" on the settings page or key L in the open menu,
@@ -126,7 +135,7 @@ void* memset(void* d, int c, u32 n) { u8* p = d; while (n--) *p++ = (u8)c; retur
 void* memcpy(void* d, const void* s, u32 n) { u8* p = d; const u8* q = s; while (n--) *p++ = *q++; return d; }
 int _fltused = 0;
 
-#define VERSION "0.33"
+#define VERSION "0.35"
 
 /* ================================================================ */
 /* Game addresses (WillRock.exe, build 2003-07-30, ImageBase 0x400000) */
@@ -136,6 +145,7 @@ int _fltused = 0;
 #define IAT_SETWINDOWLONG 0x009B1724u   /* USER32!SetWindowLongA (0x4A4A52 / 0x4A4AD9) */
 #define IAT_MOVEWINDOW    0x009B16ECu   /* USER32!MoveWindow (0x4A4ABF windowed sizing) */
 #define IAT_SETWINDOWPOS  0x009B16F4u   /* USER32!SetWindowPos (0x4A4AFD fullscreen sizing) */
+#define IAT_PEEKMESSAGE   0x009B1734u   /* USER32!PeekMessageA (main loop 0x4A4C7C) */
 #define ADDR_HWND         0x00652018u   /* game window */
 #define ADDR_CAM_ASPECT   0x00636BDCu   /* float 0.75: camera aspect (height/width) applied on level init */
 #define ADDR_CAM_FOV      0x00636BD8u   /* float 75.0: horizontal FOV applied on level init */
@@ -144,6 +154,9 @@ int _fltused = 0;
 #define ADDR_CAMERA_P     0x0098E828u   /* -> main camera, +0x14C hfov, +0x154 aspect */
 #define FN_CAM_SETASPECT  0x00569EF0u   /* thiscall(cam, float aspect), ret 4 */
 #define FN_CAM_SETFOV     0x00569FF0u   /* thiscall(cam, float hfov), ret 4 */
+#define ADDR_PLAYER_P     0x00641BF8u   /* -> player, 0 = none */
+#define ADDR_CROSS        0x0098EA94u   /* crosshair object: +0x08/+0x0C middle in pixels (float), +0x1C lock mask (drawn only at 0) */
+#define ADDR_SCREEN       0x009A57D0u   /* int width, height of the picture that middle belongs to (0x535580) */
 
 /* ---------------- tiny string helpers ---------------- */
 static int s_len(const char* s) { int n = 0; while (s[n]) n++; return n; }
@@ -262,6 +275,46 @@ static const int g_menuSizes[] = { 0, 80, 100, 125, 150, 175, 200 };      /* per
 static int  g_menuSize, g_menuPct = 100;   /* index into g_menuSizes / size really used */
 static int  g_lang;                        /* menu + info line: 0 English, 1 German */
 #define TR(de, en) (g_lang ? (de) : (en))
+/* v0.34: texture filter, brightness, own crosshair */
+static const int g_anisoSteps[] = { 0, 2, 4, 8, 16 };      /* 0 = off: the filters stay as the game sets them */
+#define NANISO 5
+static int   g_aniso = NANISO - 1;         /* index into g_anisoSteps */
+static int   g_anisoMax;                   /* highest level of the graphics card, 0 = not asked yet, 1 = cannot do it */
+static float g_gamma = 1.0f;               /* above 1 = brighter, below 1 = darker, 1 = off */
+static int   g_gamFail;
+enum { CR_GAME, CR_OFF, CR_DOT, CR_CROSS, CR_GAP, CR_CIRCLE, CR_CIRCLEDOT, NCROSS };
+#define NCRCOL 6
+static int   g_cross, g_crCol, g_crOutline = 1;
+static float g_crSize = 12, g_crThick = 2, g_crGap = 5, g_crOpac = 100;      /* pixels at 1080 lines, percent */
+static const char* const g_crossKey[NCROSS] = { "game", "off", "dot", "cross", "crossgap", "circle", "circledot" };
+static const char* const g_crossName[2][NCROSS] = {
+    { "game (original)", "off", "dot", "cross", "cross with gap", "circle", "circle + dot" },
+    { "Spiel (Original)", "aus", "Punkt", "Kreuz", "Kreuz mit Luecke", "Kreis", "Kreis + Punkt" }
+};
+static const char* const g_crColKey[NCRCOL] = { "white", "green", "red", "yellow", "cyan", "magenta" };
+static const char* const g_crColDe[NCRCOL]  = { "weiss", "gruen", "rot", "gelb", "cyan", "magenta" };
+static const u32 g_crColRgb[NCRCOL] = { 0xFFFFFF, 0x00FF00, 0xFF0000, 0xFFFF00, 0x00FFFF, 0xFF00FF };
+/* v0.34: photo mode */
+static int   g_phWeapon = 1, g_phHud = 1, g_phHelp = 1;    /* hide weapon + legs, hide HUD, key help on the screen */
+static float g_phSpeed = 6, g_phMouse = 1;                 /* metres per second, factor */
+static int   g_photo;                      /* photo mode is running */
+static void* g_phPlayer; static u8* g_phCam;               /* player and camera it was started with */
+/* photo mode possible / can go on: level loaded (0x40000), but no cutscene (0x200), demo (0x800), menu (0x1000), loading screen
+   (0x20000), finished level (0x80000), level change (0x400000), video (0x800000) or program end (8); still the same player */
+static int photoOk(void) {
+    return (*(volatile u32*)ADDR_APPSTATE & 0x00CE1A08u) == 0x40000u && g_phPlayer && *(void**)ADDR_PLAYER_P == g_phPlayer
+        && g_phCam && *(u8**)ADDR_CAMERA_P == g_phCam;
+}
+static int photoOn(void) { return g_photo && photoOk(); }
+static double g_phMsgT;                    /* photo mode has just ended: until then the messages stay hidden ("paused" stands for 1 s) */
+static double qpcNowD(void);
+/* v0.35: frame time display */
+enum { PF_OFF, PF_GRAPH, PF_NUM, NPERF };
+static int   g_perf, g_perfPos = 1, g_perfBig;             /* position: bit 0 = right, bit 1 = bottom; big: font of the menu */
+static const char* const g_perfKey[NPERF] = { "off", "graph", "numbers" };
+static const char* const g_perfName[2][NPERF] = { { "off", "graph and numbers", "numbers only" }, { "aus", "Graph und Zahlen", "nur Zahlen" } };
+static const char* const g_perfPosKey[4] = { "topleft", "topright", "bottomleft", "bottomright" };
+static const char* const g_perfPosName[2][4] = { { "top left", "top right", "bottom left", "bottom right" }, { "oben links", "oben rechts", "unten links", "unten rechts" } };
 static char g_monDev[40];                 /* e.g. \\.\DISPLAY2 from VIDEO_Drv */
 static char g_drvIni[200], g_drvOverride[200];   /* VIDEO_Drv as in willrock.ini / adapter of the chosen monitor */
 typedef struct { int l, t, r, b, primary; char dev[32]; } Mon;
@@ -300,7 +353,35 @@ static const char g_defIni[] =
     "; MenuSize: size of the F6 menu in percent (80, 100, 125, 150, 175, 200), auto = by screen size\r\n"
     "MenuSize=auto\r\n"
     "; Language: language of the F6 menu and the info line, en or de (in the menu: key L)\r\n"
-    "Language=en\r\n";
+    "Language=en\r\n"
+    "; Anisotropy: sharper textures on floors and walls seen at a flat angle: off, 2, 4, 8 or 16 (limited by the graphics card)\r\n"
+    "Anisotropy=16\r\n"
+    "; Gamma: brightness of the game picture only (not of the monitor), 0.50-2.40, 1.00 = off\r\n"
+    "Gamma=1.00\r\n"
+    "; Crosshair: game = the game's own, off = none, or one drawn by the mod: dot, cross, crossgap, circle, circledot\r\n"
+    "Crosshair=game\r\n"
+    "; CrosshairSize (2-60), CrosshairThickness (1-10), CrosshairGap (0-30): pixels at 1080 lines, they grow with the screen height\r\n"
+    "CrosshairSize=12\r\n"
+    "CrosshairThickness=2\r\n"
+    "CrosshairGap=5\r\n"
+    "; CrosshairColor: white, green, red, yellow, cyan or magenta. CrosshairOpacity: 10-100 percent\r\n"
+    "CrosshairColor=white\r\n"
+    "CrosshairOpacity=100\r\n"
+    "; CrosshairOutline: 1 = thin dark edge, 0 = none\r\n"
+    "CrosshairOutline=1\r\n"
+    "; Photo mode (in game: Shift+F12): PhotoHideWeapon and PhotoHideHUD: 1 = not drawn, 0 = visible\r\n"
+    "PhotoHideWeapon=1\r\n"
+    "PhotoHideHUD=1\r\n"
+    "; PhotoSpeed: camera speed in metres per second (1-30), PhotoMouse: speed of looking around (0.2-3.0)\r\n"
+    "PhotoSpeed=6\r\n"
+    "PhotoMouse=1.00\r\n"
+    "; PhotoHelp: 1 = keys shown at the bottom of the screen (never in the F9 picture), 0 = off\r\n"
+    "PhotoHelp=1\r\n"
+    "; FrameGraph: frame time display: off, graph (with numbers) or numbers (in game: Ctrl+F12)\r\n"
+    "FrameGraph=off\r\n"
+    "; FrameGraphPos: topleft, topright, bottomleft or bottomright. FrameGraphSize: small or large (font of the F6 menu)\r\n"
+    "FrameGraphPos=topright\r\n"
+    "FrameGraphSize=small\r\n";
 
 static char g_iniPath[300], g_gameIni[300];
 
@@ -428,6 +509,33 @@ static void readSettings(void) {
     GetPrivateProfileStringA("Graphics", "MenuSize", "auto", v, sizeof(v), g_iniPath);
     { int k, z = parseInt(v, NULL); for (k = 1; k < NMENUSIZE; k++) if (g_menuSizes[k] == z) g_menuSize = k; }
     GetPrivateProfileStringA("Graphics", "Language", "en", v, sizeof(v), g_iniPath); g_lang = lc(v[0]) == 'd';
+    {   /* v0.34 */
+        int k, z = 16;
+        GetPrivateProfileStringA("Graphics", "Anisotropy", "16", v, sizeof(v), g_iniPath);
+        if (s_ieq(v, "off")) z = 0; else if (v[0] >= '0' && v[0] <= '9') z = parseInt(v, NULL);
+        if (z == 1) z = 0;
+        for (g_aniso = NANISO - 1, k = 0; k < NANISO; k++) if (g_anisoSteps[k] == z) g_aniso = k;
+        g_gamma = iniF("Gamma", 1.0f, 0.499f, 2.401f);
+        GetPrivateProfileStringA("Graphics", "Crosshair", "game", v, sizeof(v), g_iniPath);
+        for (g_cross = CR_GAME, k = 0; k < NCROSS; k++) if (s_ieq(v, g_crossKey[k])) g_cross = k;
+        GetPrivateProfileStringA("Graphics", "CrosshairColor", "white", v, sizeof(v), g_iniPath);
+        for (g_crCol = 0, k = 0; k < NCRCOL; k++) if (s_ieq(v, g_crColKey[k])) g_crCol = k;
+        g_crSize = iniF("CrosshairSize", 12, 2, 60);
+        g_crThick = iniF("CrosshairThickness", 2, 1, 10);
+        g_crGap = iniF("CrosshairGap", 5, 0, 30);
+        g_crOpac = iniF("CrosshairOpacity", 100, 10, 100);
+        GetPrivateProfileStringA("Graphics", "CrosshairOutline", "1", v, sizeof(v), g_iniPath); g_crOutline = v[0] != '0';
+        GetPrivateProfileStringA("Graphics", "PhotoHideWeapon", "1", v, sizeof(v), g_iniPath); g_phWeapon = v[0] != '0';
+        GetPrivateProfileStringA("Graphics", "PhotoHideHUD", "1", v, sizeof(v), g_iniPath); g_phHud = v[0] != '0';
+        GetPrivateProfileStringA("Graphics", "PhotoHelp", "1", v, sizeof(v), g_iniPath); g_phHelp = v[0] != '0';
+        g_phSpeed = iniF("PhotoSpeed", 6, 1, 30);
+        g_phMouse = iniF("PhotoMouse", 1.0f, 0.199f, 3.001f);
+        GetPrivateProfileStringA("Graphics", "FrameGraph", "off", v, sizeof(v), g_iniPath);
+        for (g_perf = PF_OFF, k = 0; k < NPERF; k++) if (s_ieq(v, g_perfKey[k])) g_perf = k;
+        GetPrivateProfileStringA("Graphics", "FrameGraphPos", "topright", v, sizeof(v), g_iniPath);
+        for (g_perfPos = 1, k = 0; k < 4; k++) if (s_ieq(v, g_perfPosKey[k])) g_perfPos = k;
+        GetPrivateProfileStringA("Graphics", "FrameGraphSize", "small", v, sizeof(v), g_iniPath); g_perfBig = s_ieq(v, "large");
+    }
     /* graphics adapter chosen in the game's settings: "... (\\.\DISPLAY2); Direct3D T&L HAL" */
     GetPrivateProfileStringA("Video", "VIDEO_Drv", "", g_drvIni, sizeof(g_drvIni), g_gameIni);
     g_monDev[0] = 0;
@@ -725,6 +833,10 @@ static int clientScreenRect(int* r) {
 
 static float f_tan(float x) { float r; __asm__("fptan\n\tfstp %%st(0)" : "=t"(r) : "0"(x)); return r; }
 static float f_atan(float x) { float r; __asm__("fld1\n\tfpatan" : "=t"(r) : "0"(x)); return r; }
+static float f_atan2(float y, float x) { float r; __asm__("fpatan" : "=t"(r) : "0"(x), "u"(y) : "st(1)"); return r; }
+static float f_sin(float x) { float r; __asm__("fsin" : "=t"(r) : "0"(x)); return r; }
+static float f_cos(float x) { float r; __asm__("fcos" : "=t"(r) : "0"(x)); return r; }
+static float f_sqrt(float x) { float r; __asm__("fsqrt" : "=t"(r) : "0"(x)); return r; }
 #define DEG2RAD 0.0174532925f
 typedef HRESULT (WINAPI *PFN_QI)(void*, const u32*, void**);
 typedef u32     (WINAPI *PFN_Rel)(void*);
@@ -1168,6 +1280,14 @@ static void __thiscall h_ItemDraw(void* item, u32 a) {
     }
     if (ret == 0x00529FBF) { node = it - 0x6C; g_compNode = node; }
     else if (ret == 0x00529FE5) node = g_compNode;
+    if (photoOn()) {                                       /* photo mode: no HUD, and never the messages (the game writes "paused") */
+        u8* msg = NULL;
+        if (g_phHud || (node && txtClassify(node, &msg) == TXC_SUB)) return;
+    } else if (g_phMsgT != 0) {
+        u8* msg = NULL;
+        if (qpcNowD() >= g_phMsgT) g_phMsgT = 0;
+        else if (node && txtClassify(node, &msg) == TXC_SUB) return;
+    }
     if (!hudPart && inMenu()) {                            /* v0.30: 2D parts of the menus + cursor */
         u32 fl = *(u32*)(it + 0x40);
         float kx, ky;
@@ -1246,12 +1366,42 @@ static void infoToggle(void) {
     g_vram ^= 1;
     WritePrivateProfileStringA("Graphics", "InfoLine", g_vram ? "1" : "0", g_iniPath);
 }
+static void perfSave(void) {
+    WritePrivateProfileStringA("Graphics", "FrameGraph", g_perfKey[g_perf], g_iniPath);
+    WritePrivateProfileStringA("Graphics", "FrameGraphPos", g_perfPosKey[g_perfPos], g_iniPath);
+    WritePrivateProfileStringA("Graphics", "FrameGraphSize", g_perfBig ? "large" : "small", g_iniPath);
+}
+static void perfReset(void);
 static void txtSave(void) {
     char v[16];
     s_flt(v, g_txtSub);  WritePrivateProfileStringA("Graphics", "TextSubtitles", v, g_iniPath);
     s_flt(v, g_txtMenu); WritePrivateProfileStringA("Graphics", "TextMenu", v, g_iniPath);
     s_dec(v, (int)g_txtSubX); WritePrivateProfileStringA("Graphics", "TextSubtitlesX", v, g_iniPath);
     s_dec(v, (int)g_txtSubY); WritePrivateProfileStringA("Graphics", "TextSubtitlesY", v, g_iniPath);
+}
+static void picSave(void) {                                 /* v0.34: texture filter, brightness */
+    char v[16];
+    if (g_aniso) s_dec(v, g_anisoSteps[g_aniso]); else s_cpy(v, "off");
+    WritePrivateProfileStringA("Graphics", "Anisotropy", v, g_iniPath);
+    s_flt2(v, g_gamma); WritePrivateProfileStringA("Graphics", "Gamma", v, g_iniPath);
+}
+static void crossSave(void) {
+    char v[16];
+    WritePrivateProfileStringA("Graphics", "Crosshair", g_crossKey[g_cross], g_iniPath);
+    s_dec(v, (int)(g_crSize + 0.5f)); WritePrivateProfileStringA("Graphics", "CrosshairSize", v, g_iniPath);
+    s_dec(v, (int)(g_crThick + 0.5f)); WritePrivateProfileStringA("Graphics", "CrosshairThickness", v, g_iniPath);
+    s_dec(v, (int)(g_crGap + 0.5f)); WritePrivateProfileStringA("Graphics", "CrosshairGap", v, g_iniPath);
+    WritePrivateProfileStringA("Graphics", "CrosshairColor", g_crColKey[g_crCol], g_iniPath);
+    s_dec(v, (int)(g_crOpac + 0.5f)); WritePrivateProfileStringA("Graphics", "CrosshairOpacity", v, g_iniPath);
+    WritePrivateProfileStringA("Graphics", "CrosshairOutline", g_crOutline ? "1" : "0", g_iniPath);
+}
+static void photoSave(void) {
+    char v[16];
+    WritePrivateProfileStringA("Graphics", "PhotoHideWeapon", g_phWeapon ? "1" : "0", g_iniPath);
+    WritePrivateProfileStringA("Graphics", "PhotoHideHUD", g_phHud ? "1" : "0", g_iniPath);
+    WritePrivateProfileStringA("Graphics", "PhotoHelp", g_phHelp ? "1" : "0", g_iniPath);
+    s_dec(v, (int)(g_phSpeed + 0.5f)); WritePrivateProfileStringA("Graphics", "PhotoSpeed", v, g_iniPath);
+    s_flt2(v, g_phMouse); WritePrivateProfileStringA("Graphics", "PhotoMouse", v, g_iniPath);
 }
 
 /* ================================================================ */
@@ -1262,13 +1412,14 @@ static void txtSave(void) {
    as untextured triangles, all in one BeginScene/EndScene on the game's own D3D device.
    The device is read from the game ([0x656218]+0x77C, used at 0x4BF7AD for SetTransform) instead of
    hooking Direct3D, so the trainer's D3D hooks are never touched (two mods re-patching the same
-   vtable slots would call each other forever). */
+   vtable slots would call each other forever). v0.34: only the texture filter hooks the device, in slots the
+   trainer does not use. */
 #define ADDR_RENDERER_P   0x00656218u      /* -> renderer, +0x77C = IDirect3DDevice7 */
 typedef struct { float x, y, z, rhw; u32 c; } Vtx;
 typedef struct { float x, y, z, rhw; u32 c; float u, v; } TVtx;
-#define MAXBV 1536
+#define MAXBV 8192
 #define MAXQV 18000
-static Vtx  g_bv[MAXBV]; static int g_nbv;     /* panels, slider bars (triangle list) */
+static Vtx  g_bv[MAXBV]; static int g_nbv;     /* panels, slider bars, crosshair (triangle list) */
 static TVtx g_qv[MAXQV]; static int g_nqv;     /* text quads */
 static Vtx  g_cv[64];    static int g_ncv;     /* mouse cursor */
 static void* g_fontTex; static void* g_fontDD; static int g_fontFail;
@@ -1281,6 +1432,7 @@ static int   g_surfW = 1920, g_surfH = 1080;
 typedef HRESULT (WINAPI *PFN_Lock)(void*, void*, void*, u32, void*);
 typedef HRESULT (WINAPI *PFN_Unlock)(void*, void*);
 typedef HRESULT (WINAPI *PFN_Dev0)(void*);
+typedef HRESULT (WINAPI *PFN_Dev1)(void*, void*);                    /* GetCaps, GetViewport, SetViewport */
 typedef HRESULT (WINAPI *PFN_GetRS)(void*, u32, u32*);
 typedef HRESULT (WINAPI *PFN_SetRS)(void*, u32, u32);
 typedef HRESULT (WINAPI *PFN_DrawPrim)(void*, u32, u32, void*, u32, u32);
@@ -1293,7 +1445,8 @@ typedef HRESULT (WINAPI *PFN_IsLost)(void*);
 
 /* ---------------- screenshots (v0.33) ----------------
    The back buffer is copied on the game's thread (h_BltFast), PNG packing runs in an own thread so the game does not stop.
-   g_shotReq: 1 = as on screen (copied after the trainer has drawn too), 2 = game picture only (copied before any overlay) */
+   g_shotReq: 1 = as on screen (copied after the trainer has drawn too), 2 = game picture only (copied before any overlay;
+   brightness and own crosshair are already in it) */
 static int   g_shotReq, g_shotW, g_shotH, g_shotRc;
 static volatile int g_shotState;          /* 0 idle, 1 saving, 2 saved, 3 failed */
 static u8*   g_shotBuf;
@@ -1302,6 +1455,7 @@ static u16   g_shotPathW[360];
 static u32   g_noteT;
 static int   g_noteBad;
 static int noteOn(void) { return g_note[0] && GetTickCount() - g_noteT < 4000 && g_shotReq != 1; }     /* never part of a screenshot */
+static void noteSet(const char* s, int bad) { s_cpy(g_note, s); g_noteBad = bad; g_noteT = GetTickCount(); }
 static void shotNote(int ok, int code) {
     char t[420], n[16];
     s_cpy(t, ok ? "Screenshot saved: " : "Screenshot failed, code "); s_dec(n, code); s_cat(t, ok ? g_shotDir : n);
@@ -1565,23 +1719,45 @@ static void addQuad(Vtx* arr, int* n, int max, float x0, float y0, float x1, flo
     for (k = 0; k < 6; k++) { v[k].z = 0; v[k].rhw = 1; v[k].c = c; arr[(*n)++] = v[k]; }
 }
 
-static const u32 g_rsList[] = { 7 /*ZENABLE*/, 14 /*ZWRITE*/, 27 /*ALPHABLEND*/, 28 /*FOG*/, 22 /*CULL*/, 15 /*ALPHATEST*/, 8 /*FILLMODE*/, 19 /*SRCBLEND*/, 20 /*DESTBLEND*/, 52 /*STENCIL*/ };
-static const u32 g_rsSet[]  = { 0, 0, 1, 0, 1, 0, 3, 5, 6, 0 };
-#define NRS 10
+/* states we change. The game keeps its own copy and only sends changes, so all of them have to be put back exactly */
+static const u32 g_rsList[] = { 7 /*ZENABLE*/, 14 /*ZWRITE*/, 27 /*ALPHABLEND*/, 28 /*FOG*/, 22 /*CULL*/, 15 /*ALPHATEST*/, 8 /*FILLMODE*/, 19 /*SRCBLEND*/, 20 /*DESTBLEND*/, 52 /*STENCIL*/,
+                                9 /*SHADEMODE*/, 26 /*DITHER*/, 29 /*SPECULAR*/, 41 /*COLORKEY*/, 128 /*WRAP0*/, 152 /*CLIPPLANES*/ };
+static const u32 g_rsSet[]  = { 0, 0, 1, 0, 1, 0, 3, 5, 6, 0, 2, 0, 0, 0, 0, 0 };
+#define NRS 16
+static const u32 g_tsList[] = { 1, 2, 3, 4, 5, 6, 16, 17, 18, 11 /*TEXCOORDINDEX*/, 24 /*TEXTURETRANSFORM*/ };      /* texture stage 0 */
+#define NTS 11
+typedef struct { u32 rs[NRS], ts[NTS], ts1, vp[6]; int vpSet; void* tex; } DevState;
+
+static void devSave(void* dev, DevState* s) {                        /* save + set our values: whole picture, no texture, only stage 0 */
+    void** vt = *(void***)dev;
+    int i;
+    for (i = 0; i < NRS; i++) { s->rs[i] = 0; ((PFN_GetRS)vt[21])(dev, g_rsList[i], &s->rs[i]); ((PFN_SetRS)vt[20])(dev, g_rsList[i], g_rsSet[i]); }
+    s->tex = NULL;
+    ((PFN_GetTex)vt[34])(dev, 0, &s->tex);
+    for (i = 0; i < NTS; i++) { s->ts[i] = 0; ((PFN_GetTSS)vt[36])(dev, 0, g_tsList[i], &s->ts[i]); }
+    s->ts1 = 1; ((PFN_GetTSS)vt[36])(dev, 1, 1, &s->ts1);
+    ((PFN_SetTSS)vt[37])(dev, 1, 1, 1 /*DISABLE*/);
+    ((PFN_SetTSS)vt[37])(dev, 0, 11, 0); ((PFN_SetTSS)vt[37])(dev, 0, 24, 0);
+    ((PFN_SetTex)vt[35])(dev, 0, NULL);
+    s->vpSet = ((PFN_Dev1)vt[15])(dev, s->vp) == 0 && (s->vp[0] || s->vp[1] || s->vp[2] != (u32)g_surfW || s->vp[3] != (u32)g_surfH);
+    if (s->vpSet) { u32 v[6] = { 0, 0, (u32)g_surfW, (u32)g_surfH, 0, 0x3F800000u }; ((PFN_Dev1)vt[13])(dev, v); }
+}
+static void devRestore(void* dev, DevState* s) {
+    void** vt = *(void***)dev;
+    int i;
+    if (s->vpSet) ((PFN_Dev1)vt[13])(dev, s->vp);
+    for (i = 0; i < NTS; i++) ((PFN_SetTSS)vt[37])(dev, 0, g_tsList[i], s->ts[i]);
+    ((PFN_SetTSS)vt[37])(dev, 1, 1, s->ts1);
+    ((PFN_SetTex)vt[35])(dev, 0, s->tex);
+    if (s->tex) ((PFN_Rel)(*(void***)s->tex)[2])(s->tex);
+    for (i = 0; i < NRS; i++) ((PFN_SetRS)vt[20])(dev, g_rsList[i], s->rs[i]);
+}
 
 static int d3dFlush(void* dev) {
     void** vt = *(void***)dev;
-    static const u32 tssList[] = { 1, 2, 3, 4, 5, 6, 16, 17, 18 };
-    u32 save[NRS], ts[9], ts1;
-    void* tex = NULL;
-    int i;
+    DevState s;
     if (((PFN_Dev0)vt[5])(dev) != 0) return 0;                       /* BeginScene */
-    for (i = 0; i < NRS; i++) { save[i] = 0; ((PFN_GetRS)vt[21])(dev, g_rsList[i], &save[i]); ((PFN_SetRS)vt[20])(dev, g_rsList[i], g_rsSet[i]); }
-    ((PFN_GetTex)vt[34])(dev, 0, &tex);
-    for (i = 0; i < 9; i++) ((PFN_GetTSS)vt[36])(dev, 0, tssList[i], &ts[i]);
-    ((PFN_GetTSS)vt[36])(dev, 1, 1, &ts1);
-    ((PFN_SetTSS)vt[37])(dev, 1, 1, 1 /*DISABLE*/);
-    ((PFN_SetTex)vt[35])(dev, 0, NULL);
+    devSave(dev, &s);
     ((PFN_SetTSS)vt[37])(dev, 0, 1, 2 /*SELECTARG1*/); ((PFN_SetTSS)vt[37])(dev, 0, 2, 0 /*DIFFUSE*/);
     ((PFN_SetTSS)vt[37])(dev, 0, 4, 2); ((PFN_SetTSS)vt[37])(dev, 0, 5, 0);
     if (g_nbv) ((PFN_DrawPrim)vt[25])(dev, 4 /*TRIANGLELIST*/, 0x44 /*XYZRHW|DIFFUSE*/, g_bv, (u32)g_nbv, 0);
@@ -1596,13 +1772,318 @@ static int d3dFlush(void* dev) {
         ((PFN_SetTSS)vt[37])(dev, 0, 4, 2); ((PFN_SetTSS)vt[37])(dev, 0, 5, 0);
     }
     if (g_ncv) ((PFN_DrawPrim)vt[25])(dev, 4, 0x44, g_cv, (u32)g_ncv, 0);
-    for (i = 0; i < 9; i++) ((PFN_SetTSS)vt[37])(dev, 0, tssList[i], ts[i]);
-    ((PFN_SetTSS)vt[37])(dev, 1, 1, ts1);
-    ((PFN_SetTex)vt[35])(dev, 0, tex);
-    if (tex) ((PFN_Rel)(*(void***)tex)[2])(tex);
-    for (i = 0; i < NRS; i++) ((PFN_SetRS)vt[20])(dev, g_rsList[i], save[i]);
+    devRestore(dev, &s);
     ((PFN_Dev0)vt[6])(dev);                                         /* EndScene */
     return 1;
+}
+
+/* ---------------- anisotropic texture filter (v0.34) ----------------
+   The game sets its filters only through SetTextureStageState (0x4BEB40: MAG, MIN, MIP; MIN 1 = point, 2 = linear,
+   3 = anisotropic) and never the level (MAXANISOTROPY), so even its 3 looks like linear. Both functions are hooked: a MIN filter
+   above point becomes 3 with the chosen level, point (overlays of both mods) stays point. GetTextureStageState still
+   returns what was set, so saving and restoring states works as before.
+   Every Direct3D device has its own function table (d3dim700 copies it), the game builds a new device after alt-tab or a new
+   resolution: checked in every frame. The trainer uses other slots of it (11, 20). */
+static PFN_GetTSS o_GetTSS; static PFN_SetTSS o_SetTSS;
+static void** g_tssVt;                      /* function table of the last device */
+static int    g_anisoN = 1;                 /* level in use, 1 = off */
+static u8     g_minF[8];                    /* MIN filter per texture stage as it was set from outside */
+static int    g_capsBad;                    /* failed GetCaps calls in a row */
+static HRESULT WINAPI h_SetTSS(void* dev, u32 st, u32 type, u32 v) {
+    if (type == 17 /*MINFILTER*/ && st < 8) {
+        g_minF[st] = (u8)v;
+        if (v > 1 && g_anisoN > 1) { o_SetTSS(dev, st, 21 /*MAXANISOTROPY*/, (u32)g_anisoN); v = 3; }
+    }
+    return o_SetTSS(dev, st, type, v);
+}
+static HRESULT WINAPI h_GetTSS(void* dev, u32 st, u32 type, u32* v) {
+    HRESULT hr = o_GetTSS(dev, st, type, v);
+    if (hr == 0 && type == 17 && st < 8 && v && *v == 3 && g_minF[st] == 2) *v = 2;
+    return hr;
+}
+static int anisoIdx(void) {                  /* chosen step, lowered to what the card can do */
+    int n = g_aniso;
+    while (n && g_anisoMax && g_anisoSteps[n] > g_anisoMax) n--;
+    return n;
+}
+static int filterTick(void* dev) {           /* 1 = function table just hooked: a new device, also at the old address */
+    static void* mod;
+    void** vt = *(void***)dev;
+    void* m = GetModuleHandleA("d3dim700.dll");
+    int known, fresh = 0, n;
+    u32 s, v, cd[64];                        /* D3DDEVICEDESC7: 59 values */
+    if (m != mod) { mod = m; g_tssVt = NULL; }        /* loaded again, maybe somewhere else: o_GetTSS/o_SetTSS are read anew before they are used */
+    known = vt == g_tssVt || vt[36] == (void*)h_GetTSS || vt[37] == (void*)h_SetTSS;
+    if (!known) {
+        char t[96], x[16];
+        HRESULT hr;
+        memset(cd, 0, sizeof(cd));
+        hr = ((PFN_Dev1)vt[3])(dev, cd);
+        if (hr && ++g_capsBad < 60) return 0;          /* no answer: asked again in the next frame, given up after 60 */
+        g_capsBad = 0;
+        g_anisoMax = !hr && cd[37] > 1 && (cd[24] & 0x400 /*MINFANISOTROPIC*/) ? (int)cd[37] : 1;
+        s_cpy(t, "Texture filter: anisotropic "); s_cat(t, g_anisoMax > 1 ? "up to " : hr ? "off, GetCaps failed 60 times" : "not supported by the graphics card");
+        if (g_anisoMax > 1) { s_dec(x, g_anisoMax); s_cat(t, x); s_cat(t, "x, set to "); s_dec(x, g_anisoSteps[anisoIdx()]); s_cat(x, "x"); s_cat(t, g_aniso ? x : "off"); }
+        logS(t);
+    }
+    g_tssVt = vt;
+    if (g_anisoMax < 2) return 0;
+    /* a known table is only patched again where the original is back (new device at the same address): if another hook sat on
+       top of ours, both would call each other forever */
+    if (!known || vt[36] == (void*)o_GetTSS) { patchSlot(vt, 36, (void*)h_GetTSS, (void**)&o_GetTSS); fresh = 1; }
+    if (!known || vt[37] == (void*)o_SetTSS) { patchSlot(vt, 37, (void*)h_SetTSS, (void**)&o_SetTSS); fresh = 1; }
+    n = anisoIdx() ? g_anisoSteps[anisoIdx()] : 1;
+    if (!fresh && n == g_anisoN) return 0;
+    g_anisoN = n;
+    for (s = 0; s < 8; s++) {                /* the game does not repeat values it has already set */
+        v = 1;
+        o_GetTSS(dev, s, 17, &v);
+        if (fresh && !(v == 3 && g_minF[s] == 2)) g_minF[s] = (u8)v;
+        o_SetTSS(dev, s, 21, (u32)n);
+        if (v > 1) o_SetTSS(dev, s, 17, n > 1 ? 3 : g_minF[s] > 1 ? g_minF[s] : v);
+    }
+    return fresh;
+}
+
+/* ---------------- brightness of the game picture (v0.34) ----------------
+   Done in the finished picture, the gamma ramp of the monitor is not touched: the picture is copied tile by tile into one texture
+   and blended over itself. With d = pixel, T = its copy, c = |0.5 ^ (1 / gamma) - 0.5| * 4:
+     brighter: d + c * T * (1 - d)          darker: d * ((1 - c) + c * T)
+   Black and white stay as they are, medium grey gets the same value as with a real gamma curve. The game clears the back
+   buffer after every present (0x51B959), so the effect cannot add up. */
+static void* g_gamTex; static void* g_gamDD;
+static u32   g_gamFor[10];                   /* height, width and pixel format of the picture the texture was made for */
+static int   g_gamW, g_gamH, g_gamBad;       /* size of the texture; failed frames in a row */
+static int gammaOn(void) { return g_gamma < 0.995f || g_gamma > 1.005f; }
+static float f_half(float p) {               /* 0.5 ^ p, p = 0..2 */
+    float r;
+    __asm__("f2xm1" : "=t"(r) : "0"(p * -0.5f));
+    r += 1.0f;
+    return r * r;
+}
+static void gammaFail(const char* what, HRESULT hr) {      /* a few failures while surfaces are rebuilt are normal */
+    char t[128], h[16];
+    if (++g_gamBad < 60) return;
+    g_gamFail = 1;
+    s_cpy(t, "Gamma: "); s_cat(t, what); s_cat(t, " failed, hr "); s_hex(h, (u32)hr); s_cat(t, h); s_cat(t, " - brightness off");
+    logS(t);
+}
+static int gammaTex(void* dev, const u32* bd) {            /* bd = description of the back buffer */
+    u32 t[31], cd[64], mx, w = 0, h = 0;
+    int i, same = 1;
+    HRESULT hr = 0;
+    for (i = 0; i < 10; i++) { u32 v = bd[i < 2 ? 2 + i : 16 + i]; if (g_gamFor[i] != v) same = 0; g_gamFor[i] = v; }
+    if (g_gamDD != g_dd) g_gamTex = NULL;                  /* older DirectDraw object: never touch it */
+    if (g_gamTex && (!same || ((PFN_IsLost)(*(void***)g_gamTex)[24])(g_gamTex) != 0)) {
+        ((PFN_Rel)(*(void***)g_gamTex)[2])(g_gamTex);
+        g_gamTex = NULL;
+    }
+    if (g_gamTex) return 1;
+    memset(cd, 0, sizeof(cd));
+    ((PFN_Dev1)(*(void***)dev)[3])(dev, cd);               /* GetCaps: largest texture */
+    for (mx = 2048; mx > 256 && (mx > cd[33] || mx > cd[34]); mx /= 2) {}
+    for (; mx >= 256; mx /= 2) {                           /* smaller tiles if the memory is not enough */
+        for (w = 256; w < bd[3] && w < mx; w *= 2) {}
+        for (h = 256; h < bd[2] && h < mx; h *= 2) {}
+        memset(t, 0, sizeof(t));
+        t[0] = 124; t[1] = 0x1 | 0x2 | 0x4 | 0x1000;       /* CAPS|HEIGHT|WIDTH|PIXELFORMAT */
+        t[2] = h; t[3] = w;
+        memcpy(t + 18, bd + 18, 32);                       /* pixel format of the back buffer */
+        t[26] = 0x1000 | 0x4000;                           /* TEXTURE | VIDEOMEMORY, not D3D-managed (see font texture) */
+        hr = o_CreateSurface(g_dd, t, &g_gamTex, NULL);
+        if (hr == 0 && g_gamTex) {
+            char m[96], n[16];
+            g_gamDD = g_dd; g_gamW = (int)w; g_gamH = (int)h;
+            s_cpy(m, "Gamma: texture "); s_dec(n, g_gamW); s_cat(m, n); s_cat(m, "x"); s_dec(n, g_gamH); s_cat(m, n); s_cat(m, " created");
+            logS(m);
+            return 1;
+        }
+        g_gamTex = NULL;
+    }
+    gammaFail("texture", hr);
+    return 0;
+}
+static void gammaPass(void* dev, void* back, const u32* bd) {
+    void** vt = *(void***)dev;
+    float c = (f_half(1.0f / g_gamma) - 0.5f) * 4.0f;
+    int dark = c < 0, x, y, k, w = (int)bd[3], h = (int)bd[2];
+    u32 a, col;
+    HRESULT hr = 0;
+    DevState s;
+    if (!gammaTex(dev, bd)) return;
+    if (dark) c = -c;
+    a = c > 1.0f ? 255 : (u32)(c * 255.0f + 0.5f);
+    col = dark ? a << 24 | 0xFFFFFF : 0xFF000000 | a << 16 | a << 8 | a;
+    devSave(dev, &s);
+    ((PFN_SetRS)vt[20])(dev, 19, dark ? 1 /*ZERO*/ : 10 /*INVDESTCOLOR*/);
+    ((PFN_SetRS)vt[20])(dev, 20, dark ? 3 /*SRCCOLOR*/ : 2 /*ONE*/);
+    ((PFN_SetTSS)vt[37])(dev, 0, 1, dark ? 12 /*BLENDDIFFUSEALPHA*/ : 4 /*MODULATE*/); ((PFN_SetTSS)vt[37])(dev, 0, 2, 2 /*TEXTURE*/); ((PFN_SetTSS)vt[37])(dev, 0, 3, 0 /*DIFFUSE*/);
+    ((PFN_SetTSS)vt[37])(dev, 0, 4, 2 /*SELECTARG1*/); ((PFN_SetTSS)vt[37])(dev, 0, 5, 0);
+    ((PFN_SetTSS)vt[37])(dev, 0, 16, 1 /*POINT*/); ((PFN_SetTSS)vt[37])(dev, 0, 17, 1); ((PFN_SetTSS)vt[37])(dev, 0, 18, 1);
+    ((PFN_SetTex)vt[35])(dev, 0, g_gamTex);
+    for (y = 0; y < h && !hr; y += g_gamH) for (x = 0; x < w && !hr; x += g_gamW) {
+        int x1 = x + g_gamW < w ? x + g_gamW : w, y1 = y + g_gamH < h ? y + g_gamH : h, r[4], d[4];
+        TVtx q[6];
+        r[0] = x; r[1] = y; r[2] = x1; r[3] = y1;
+        d[0] = d[1] = 0; d[2] = x1 - x; d[3] = y1 - y;
+        hr = o_Blt(g_gamTex, d, back, r, 0x1000000 /*WAIT*/, NULL);
+        if (hr) { gammaFail("copy", hr); break; }
+        for (k = 0; k < 6; k++) {                          /* 0 left top, 1 right top, 2 left bottom, 3 = 1, 4 right bottom, 5 = 2 */
+            int rt = k == 1 || k == 3 || k == 4, bo = k == 2 || k == 4 || k == 5;
+            q[k].x = (float)(rt ? x1 : x) - 0.5f; q[k].y = (float)(bo ? y1 : y) - 0.5f;        /* texel n exactly on pixel n */
+            q[k].u = rt ? (float)d[2] / (float)g_gamW : 0.0f; q[k].v = bo ? (float)d[3] / (float)g_gamH : 0.0f;
+            q[k].z = 0; q[k].rhw = 1; q[k].c = col;
+        }
+        hr = ((PFN_Dev0)vt[5])(dev);                       /* BeginScene; the copies run outside of it */
+        if (!hr) {
+            hr = ((PFN_DrawPrim)vt[25])(dev, 4, 0x144, q, 6, 0);
+            ((PFN_Dev0)vt[6])(dev);
+        }
+        if (hr) gammaFail("drawing", hr);
+    }
+    devRestore(dev, &s);
+    if (!hr) g_gamBad = 0;
+}
+
+/* ---------------- own crosshair (v0.34) ----------------
+   Sizes are pixels at 1080 lines and grow with the height of the picture. All edges lie on whole pixels and equally far from the
+   middle, so on a screen with an even size lines are an even number of pixels wide. Straight shapes are cut into rectangles that
+   never overlap (a translucent colour must not add up), round ones are rings of triangles with soft edges. */
+#define CR_SEG 48                            /* parts of a circle */
+static float crHalf(float c, float v) {      /* half a width next to v that puts both edges around the middle c on whole pixels */
+    float o = c - (float)(int)c, h = (float)(int)(v - o + 0.5f) + o;
+    return h < 0.5f ? 1.0f : h;
+}
+static int crCell(float (*r)[4], int n, float o, float x, float y) {      /* 2 inside a rectangle, 1 in the dark edge around it */
+    int i, c = 0;
+    for (i = 0; i < n; i++) {
+        if (x > r[i][0] && x < r[i][2] && y > r[i][1] && y < r[i][3]) return 2;
+        if (x > r[i][0] - o && x < r[i][2] + o && y > r[i][1] - o && y < r[i][3] + o) c = 1;
+    }
+    return c;
+}
+static void crRects(float (*r)[4], int n, float o, u32 fill, u32 dark) {
+    float g[2][17];                          /* all x and y at which something begins or ends, sorted */
+    int m[2], a, i, j, k;
+    for (a = 0; a < 2; a++) for (m[a] = 0, i = 0; i < n; i++) for (k = 0; k < 4; k++) {
+        float v = r[i][a + (k & 2)] + ((k & 1) ? ((k & 2) ? o : -o) : 0.0f);
+        for (j = 0; j < m[a] && g[a][j] < v; j++) {}
+        if (j < m[a] && g[a][j] == v) continue;
+        for (int q = m[a]++; q > j; q--) g[a][q] = g[a][q - 1];
+        g[a][j] = v;
+    }
+    for (j = 0; j + 1 < m[1]; j++) {
+        int run = 0;
+        float x0 = 0;
+        for (i = 0; i < m[0]; i++) {
+            int c = i + 1 < m[0] ? crCell(r, n, o, (g[0][i] + g[0][i + 1]) * 0.5f, (g[1][j] + g[1][j + 1]) * 0.5f) : 0;
+            if (c == run) continue;
+            if (run) addQuad(g_bv, &g_nbv, MAXBV, x0 - 0.5f, g[1][j] - 0.5f, g[0][i] - 0.5f, g[1][j + 1] - 0.5f, run == 2 ? fill : dark);
+            run = c; x0 = g[0][i];
+        }
+    }
+}
+static void crRing(float cx, float cy, float r0, float r1, u32 c0, u32 c1) {      /* colour c0 at radius r0 to c1 at r1 */
+    static float dir[CR_SEG + 1][2];
+    int i, k;
+    if (dir[0][0] == 0.0f) for (i = 0; i <= CR_SEG; i++) {                        /* every eighth has the same numbers: exactly symmetric */
+        int q = CR_SEG / 4, j = i % q, m = j * 2 <= q ? j : q - j, s = i / q % 4;
+        float t = f_tan((float)m * 0.7853982f / (float)q), b = 2.0f * t / (1.0f + t * t), a = (1.0f - t * t) / (1.0f + t * t);
+        if (m != j) { float z = a; a = b; b = z; }
+        dir[i][0] = s == 0 ? a : s == 1 ? -b : s == 2 ? -a : b;
+        dir[i][1] = s == 0 ? b : s == 1 ? a : s == 2 ? -b : -a;
+    }
+    if (r0 < 0) r0 = 0;
+    if (r1 < r0 + 0.01f) return;
+    for (i = 0; i < CR_SEG && g_nbv + 6 <= MAXBV; i++, g_nbv += 6) {
+        Vtx* v = &g_bv[g_nbv];
+        for (k = 0; k < 6; k++) {
+            int out = k == 1 || k == 3 || k == 4, next = k == 2 || k == 4 || k == 5;
+            float r = out ? r1 : r0;
+            v[k].x = cx - 0.5f + dir[i + next][0] * r; v[k].y = cy - 0.5f + dir[i + next][1] * r;
+            v[k].z = 0; v[k].rhw = 1; v[k].c = out ? c1 : c0;
+        }
+    }
+}
+static void crRound(float cx, float cy, float ri, float ro, float o, u32 fill, u32 dark) {      /* ring from ri to ro, ri = 0: disc */
+    float r[8]; u32 c[8];
+    int n = 0, i;
+    #define CR_AT(radius, colour) (r[n] = (radius), c[n++] = (colour))
+    if (ri > 0.0f) {
+        if (o > 0.0f) { CR_AT(ri - o - 0.5f, dark & 0xFFFFFF); CR_AT(ri - o + 0.5f, dark); CR_AT(ri - 0.5f, dark); }
+        else CR_AT(ri - 0.5f, fill & 0xFFFFFF);
+        CR_AT(ri + 0.5f, fill);
+    } else CR_AT(0.0f, fill);
+    CR_AT(ro - 0.5f, fill);
+    if (o > 0.0f) { CR_AT(ro + 0.5f, dark); CR_AT(ro + o - 0.5f, dark); CR_AT(ro + o + 0.5f, dark & 0xFFFFFF); }
+    else CR_AT(ro + 0.5f, fill & 0xFFFFFF);
+    #undef CR_AT
+    for (i = 0; i + 1 < n; i++) crRing(cx, cy, r[i], r[i + 1], c[i], c[i + 1]);
+}
+static void crDot(float cx, float cy, float rad, float o, u32 fill, u32 dark) {
+    float r[1][4], hx = crHalf(cx, rad), hy = crHalf(cy, rad);
+    if (hx > 1.6f) { crRound(cx, cy, 0.0f, hx, o, fill, dark); return; }
+    r[0][0] = cx - hx; r[0][1] = cy - hy; r[0][2] = cx + hx; r[0][3] = cy + hy;             /* too small to be round */
+    crRects(r, 1, o, fill, dark);
+}
+/* adds the crosshair to g_bv; middle in edge coordinates (0 = left edge of the first pixel), k = pixels per unit */
+static void crossGeometry(float cx, float cy, float k) {
+    u32 a = (u32)(g_crOpac * 2.55f + 0.5f) << 24, fill = a | g_crColRgb[g_crCol], dark = a;
+    float o = !g_crOutline ? 0.0f : k < 1.5f ? 1.0f : (float)(int)(k + 0.5f);
+    float lx = crHalf(cx, g_crSize * k), ly = crHalf(cy, g_crSize * k), tx = crHalf(cx, g_crThick * k * 0.5f), ty = crHalf(cy, g_crThick * k * 0.5f);
+    float r[4][4];
+    if (g_cross == CR_DOT) crDot(cx, cy, g_crSize * k * 0.5f, o, fill, dark);
+    else if (g_cross == CR_CROSS || (g_cross == CR_GAP && g_crGap * k < 0.5f)) {
+        r[0][0] = cx - lx; r[0][1] = cy - ty; r[0][2] = cx + lx; r[0][3] = cy + ty;
+        r[1][0] = cx - tx; r[1][1] = cy - ly; r[1][2] = cx + tx; r[1][3] = cy + ly;
+        crRects(r, 2, o, fill, dark);
+    } else if (g_cross == CR_GAP) {
+        float gx = crHalf(cx, g_crGap * k), gy = crHalf(cy, g_crGap * k);
+        lx = crHalf(cx, (g_crGap + g_crSize) * k); if (lx < gx + 1.0f) lx = gx + 1.0f;
+        ly = crHalf(cy, (g_crGap + g_crSize) * k); if (ly < gy + 1.0f) ly = gy + 1.0f;
+        r[0][0] = cx - lx; r[0][1] = cy - ty; r[0][2] = cx - gx; r[0][3] = cy + ty;
+        r[1][0] = cx + gx; r[1][1] = cy - ty; r[1][2] = cx + lx; r[1][3] = cy + ty;
+        r[2][0] = cx - tx; r[2][1] = cy - ly; r[2][2] = cx + tx; r[2][3] = cy - gy;
+        r[3][0] = cx - tx; r[3][1] = cy + gy; r[3][2] = cx + tx; r[3][3] = cy + ly;
+        crRects(r, 4, o, fill, dark);
+    } else if (g_cross >= CR_CIRCLE) {
+        float th = (float)(int)(g_crThick * k + 0.5f), ri, d;
+        if (th < 1.0f) th = 1.0f;
+        ri = lx - th;
+        if (ri < 1.0f) ri = 0.0f;
+        crRound(cx, cy, ri, lx, o, fill, dark);
+        d = ri - 2.0f * o - 1.0f;                                  /* room for the dot */
+        if (d > g_crThick * k) d = g_crThick * k;
+        if (g_cross == CR_CIRCLEDOT && d >= 1.0f) crDot(cx, cy, d, o, fill, dark);
+    }
+}
+static float crExtent(float k) {             /* half the size in pixels, with the edge */
+    float s = g_cross == CR_DOT ? g_crSize * 0.5f : g_cross == CR_GAP ? g_crSize + g_crGap : g_crSize;
+    if (s < g_crThick * 0.5f) s = g_crThick * 0.5f;
+    return s * k + (k < 1.5f ? 1.0f : k) + 2.0f;
+}
+/* the game's own crosshair is drawn by 0x513F40, but only while its lock mask is 0. The game sets and clears the bits 0-3 of it
+   (0x513F10: scope, menu, HUD off, cutscene); we use a bit of our own, so neither side disturbs the other */
+#define CROSS_BIT 0x40000000u
+static void crossHideGame(int hide) {
+    volatile u32* m = (volatile u32*)(ADDR_CROSS + 0x1C);
+    if (hide) *m |= CROSS_BIT; else *m &= ~CROSS_BIT;
+}
+/* ours is shown whenever the game would show its own: level running, no menu, no loading screen (flags of gsAppState, see 0x4ABF67) */
+static int crossShown(void) {
+    u32 f = *(volatile u32*)ADDR_APPSTATE;
+    return (f & 0x40000u /*Loaded*/) && !(f & (0x1000u /*InMenu*/ | 0x20000u /*SL_Loading*/)) && *(void**)ADDR_PLAYER_P
+        && !(*(volatile u32*)(ADDR_CROSS + 0x1C) & ~CROSS_BIT);
+}
+/* where the game aims, as a part of the picture (it may count in another resolution); whole or half pixels */
+static void crossMiddle(float* x, float* y) {
+    float w = (float)*(int*)ADDR_SCREEN, h = (float)*(int*)(ADDR_SCREEN + 4), a = 0.5f, b = 0.5f;
+    if (w > 0.0f && h > 0.0f) {
+        float u = *(float*)(ADDR_CROSS + 0x08) / w, v = *(float*)(ADDR_CROSS + 0x0C) / h;
+        if (u >= 0.4f && u <= 0.6f && v >= 0.4f && v <= 0.6f) { a = u; b = v; }       /* anything else: not set yet */
+    }
+    *x = (float)(int)(a * (float)g_surfW * 2.0f + 0.5f) * 0.5f;
+    *y = (float)(int)(b * (float)g_surfH * 2.0f + 0.5f) * 0.5f;
 }
 
 /* ---------------- current camera values ---------------- */
@@ -1700,7 +2181,39 @@ static void fovStepBoth(float dh) {
     fovOf(g_fovH, g_fovV, &h, &v);
     fovSetPair((float)(int)(h + 0.5f) + dh, fovRatio(), g_fovV > 1.0f);   /* V = auto follows H by itself */
 }
-/* ---------------- DirectInput mouse + menu keys (only while the F6 menu is open) ----------------
+/* ---------------- photo mode: camera (v0.34; the rest is below the SetFov hook) ---------------- */
+typedef struct { float row[9], pos[3], yaw, pitch, roll, fov; } PhotoCam;    /* rows like in the game's camera: right, up, forward; radians; real H-FOV in degrees */
+static PhotoCam g_ph, g_ph0;                 /* now / at the start (key R) */
+static float g_phSide = 1;                   /* 1: right = forward x up, as in the game's camera */
+static int   g_phMx, g_phMy, g_phMz;         /* mouse and wheel since the last frame, taken from the game's DirectInput mouse */
+static int   g_phHelpOn;                     /* key H: only for this time, the setting stays */
+static void  photoStart(void);
+static void  photoEnd(const char* why);
+static void  photoTick(int focus);
+/* axes from the angles: yaw 0 = +z, pitch up, roll 0 = right axis level */
+static void photoRows(PhotoCam* c) {
+    float sy = f_sin(c->yaw), cy = f_cos(c->yaw), sp = f_sin(c->pitch), cp = f_cos(c->pitch), sr = f_sin(c->roll), cr = f_cos(c->roll);
+    float r[3], u[3];
+    int i;
+    r[0] = -cy * g_phSide; r[1] = 0.0f; r[2] = sy * g_phSide;
+    u[0] = -sy * sp; u[1] = cp; u[2] = -cy * sp;
+    c->row[6] = sy * cp; c->row[7] = sp; c->row[8] = cy * cp;
+    for (i = 0; i < 3; i++) { c->row[i] = r[i] * cr - u[i] * sr; c->row[3 + i] = u[i] * cr + r[i] * sr; }
+}
+static int photoAngles(PhotoCam* c) {        /* angles from the axes, 0 = no usable camera */
+    const float *R = c->row, *U = c->row + 3, *F = c->row + 6;
+    float d = (F[1] * U[2] - F[2] * U[1]) * R[0] + (F[2] * U[0] - F[0] * U[2]) * R[1] + (F[0] * U[1] - F[1] * U[0]) * R[2];
+    float n = f_sqrt(F[0] * F[0] + F[2] * F[2]), sy, cy, sp, cp;
+    if (!((d > 0.8f && d < 1.2f) || (d < -0.8f && d > -1.2f))) return 0;
+    g_phSide = d > 0.0f ? 1.0f : -1.0f;
+    c->pitch = f_atan2(F[1], n);
+    /* straight up or down forward has no direction in the plane, but up has */
+    c->yaw = n > 0.0002f ? f_atan2(F[0], F[2]) : F[1] > 0.0f ? f_atan2(-U[0], -U[2]) : f_atan2(U[0], U[2]);
+    sy = f_sin(c->yaw); cy = f_cos(c->yaw); sp = f_sin(c->pitch); cp = f_cos(c->pitch);
+    c->roll = f_atan2((U[2] * sy - U[0] * cy) * g_phSide, U[1] * cp - (U[0] * sy + U[2] * cy) * sp);
+    return 1;
+}
+/* ---------------- DirectInput mouse + menu keys (while the F6 menu is open), all input (photo mode) ----------------
    Patched once at the first present, from our own DirectInput object: the device vtable is shared
    with the game's devices. If the trainer hooked it before, our hook wraps the trainer's. */
 typedef HRESULT (WINAPI *PFN_DICreateW)(void*, u32, void**, void*);
@@ -1726,7 +2239,7 @@ static int keyHidden(u32 dik) {
     }
     return 0;
 }
-static int diType(void* dev) {                            /* 2 mouse, 3 keyboard */
+static int diType(void* dev) {                            /* 2 mouse, 3 keyboard, 4 joystick */
     u32 caps[11];
     int i;
     for (i = 0; i < g_nDev; i++) if (g_devPtr[i] == dev) return g_devType[i];
@@ -1747,8 +2260,18 @@ static HRESULT WINAPI h_GetState(void* dev, u32 cb, void* data) {
     static u8 prev[2];
     HRESULT hr = o_GetState(dev, cb, data);
     int t;
-    if (hr != 0 || !data || (!g_menuVis && !g_escHold)) return hr;
+    if (hr != 0 || !data || (!g_menuVis && !g_escHold && !g_photo)) return hr;
     t = diType(dev);
+    if (g_photo && (t == 2 || t == 3)) {                   /* photo mode: the mouse turns our camera, the game sees nothing at all */
+        if (t == 2 && cb >= 16) { int* ms = (int*)data; g_phMx += ms[0]; g_phMy += ms[1]; g_phMz += ms[2]; }
+        memset(data, 0, cb);
+        return hr;
+    }
+    if (g_photo && t == 4 && cb >= 0x50) {                 /* DIJOYSTATE: no buttons, hats in the middle. The axes stay, their rest position is not known */
+        memset((u8*)data + 0x20, 0xFF, 16);
+        memset((u8*)data + 0x30, 0, cb >= 0xB0 ? 0x80 : 0x20);
+        return hr;
+    }
     if (t == 2 && g_menuVis && cb >= 16) {
         int* ms = (int*)data; u8* b = (u8*)data + 12;
         curMove(ms[0], ms[1]);
@@ -1767,9 +2290,20 @@ static HRESULT WINAPI h_GetData(void* dev, u32 cbObj, void* rg, u32* inout, u32 
     HRESULT hr = o_GetData(dev, cbObj, rg, inout, flags);
     u32 i, n, k = 0;
     int t;
-    if ((hr != 0 && hr != 1) || !inout || (!g_menuVis && !g_escHold)) return hr;
+    if ((hr != 0 && hr != 1) || !inout || (!g_menuVis && !g_escHold && !g_photo)) return hr;
     t = diType(dev);
     n = *inout;
+    if (g_photo && (t == 2 || t == 3 || t == 4)) {         /* photo mode: only releases of keys and buttons pass. The movement is already counted in h_GetState */
+        if (!rg || cbObj < 16) return hr;                  /* the game empties the buffer (0x595200) */
+        for (i = 0; i < n; i++) {
+            u8* r = (u8*)rg + i * cbObj;
+            if (t == 4 ? ((u32*)r)[0] >= 0x30 && (((u32*)r)[1] & 0x80) : (t == 2 && ((u32*)r)[0] < 12) || (((u32*)r)[1] & 0x80)) continue;
+            if (k != i) memcpy((u8*)rg + k * cbObj, r, cbObj);
+            k++;
+        }
+        *inout = k;
+        return hr;
+    }
     if (t == 3 && rg && cbObj >= 16) {                     /* drop presses of the menu keys, releases pass */
         for (i = 0; i < n; i++) {
             u8* r = (u8*)rg + i * cbObj;
@@ -1818,23 +2352,35 @@ static void diHook(void) {
     }
     ((PFN_Rel)(*(void***)di)[2])(di);
 }
+/* The window procedure of the game takes keys too: Esc with Shift held hides the running game and opens its settings dialog
+   (0x4A4FA3 -> 0x533530), and Shift is the fast key of the photo mode. So no key message gets through either */
+typedef BOOL (WINAPI *PFN_PeekMessageA)(void*, void*, u32, u32, u32);
+static PFN_PeekMessageA o_PeekMessageA;
+static BOOL WINAPI h_PeekMessageA(void* msg, void* hwnd, u32 lo, u32 hi, u32 remove) {
+    BOOL r = o_PeekMessageA(msg, hwnd, lo, hi, remove);
+    u32* m = (u32*)msg;                                    /* window, message, key, ... */
+    if (r && m && (m[1] == 0x100 /*WM_KEYDOWN*/ || m[1] == 0x102 /*WM_CHAR*/) && (g_photo || (g_escHold && m[2] == 0x1B))) m[1] = 0 /*WM_NULL*/;
+    return r;
+}
 
 /* ---------------- F6 menu (v0.31: built like the trainer's F5 menu) ----------------
    Fixed-size panel in the middle of the screen: categories on the left, on the right the lines of the chosen
    category with the columns name / value / key. One table (g_items) drives drawing, mouse and keyboard.
    New entries: M_* + a line in g_items and g_itemsDe, value in sliderDef/sliderGet/sliderSet or itemStep/itemValue. */
-enum { PG_FOV, PG_DISPLAY, PG_HUD, PG_SUB, PG_GMENU, PG_SETUP, NPAGE };
+enum { PG_FOV, PG_DISPLAY, PG_HUD, PG_CROSS, PG_SUB, PG_GMENU, PG_PHOTO, PG_SETUP, NPAGE };
 static const char* const g_pageName[2][NPAGE] = {
-    { "Field of view", "Display", "HUD", "Subtitles", "Game menus", "Settings" },
-    { "Sichtfeld (FOV)", "Anzeige", "HUD", "Untertitel", "Spielmenues", "Einstellungen" }
+    { "Field of view", "Display", "HUD", "Crosshair", "Subtitles", "Game menus", "Photo mode", "Settings" },
+    { "Sichtfeld (FOV)", "Anzeige", "HUD", "Fadenkreuz", "Untertitel", "Spielmenues", "Fotomodus", "Einstellungen" }
 };
 enum { T_HEAD, T_SLIDER, T_CYCLE, T_TOGGLE, T_ACTION };
 enum { H_FOV, M_HFOV, M_VFOV, M_FOVPRE, M_FOVLINK, M_ZOOM, M_ZOOMST, M_FOVRESET,
-       H_FPS, M_FPS, M_FPSPRE, H_WIN, M_MON, M_RES, M_BORDER, M_HORPLUS,
+       H_FPS, M_FPS, M_FPSPRE, H_PERF, M_PERF, M_PERFPOS, M_PERFSIZE, M_PERFRESET, H_PIC, M_ANISO, M_GAMMA, H_WIN, M_MON, M_RES, M_BORDER, M_HORPLUS,
        H_HUD, M_HUDALL, M_HUDLAY, M_HUDX, M_HUDY, H_HUDSEP, M_HUDSEP,
        M_HUD0, M_HUD1, M_HUD2, M_HUD3, M_HUD4, M_HUD5, M_HUD6, M_HUD7, M_HUDRESET,
+       H_CROSS, M_CRSTYLE, M_CRSIZE, M_CRTHICK, M_CRGAP, M_CRCOL, M_CROPAC, M_CROUT, M_CRRESET,
        H_SUB, M_SUB, M_SUBX, M_SUBY, M_SUBRESET,
        H_GMENU, M_MFOVH, M_MFOVV, M_TXTMENU, M_GMRESET,
+       H_PHOTO, M_PHSTART, M_PHWEAPON, M_PHHUD, M_PHSPEED, M_PHMOUSE, M_PHHELP, M_PHRESET,
        H_OVL, M_LANG, M_MENUSIZE, M_INFO,
        H_SHOT, M_SHOT, M_SHOTGAME, M_COUNT };
 typedef struct { u8 page, type; const char* name; const char* key; const char* help; } Item;     /* name: up to 20 characters */
@@ -1851,6 +2397,14 @@ static const Item g_items[M_COUNT] = {
     [H_FPS]      = { PG_DISPLAY, T_HEAD,   "Frame rate", "", "" },
     [M_FPS]      = { PG_DISPLAY, T_SLIDER, "FPS limit", "", "Highest frame rate, off = unlimited" },
     [M_FPSPRE]   = { PG_DISPLAY, T_CYCLE,  "Preset", "Num/", "Common frame rate limits" },
+    [H_PERF]     = { PG_DISPLAY, T_HEAD,   "Frame time display", "", "" },
+    [M_PERF]     = { PG_DISPLAY, T_CYCLE,  "Show", "Ctrl+F12", "FPS, average, 1% low (average of the slowest 1 % of frames), 0.1% low, longest frame" },
+    [M_PERFPOS]  = { PG_DISPLAY, T_CYCLE,  "Position", "", "Corner of the screen" },
+    [M_PERFSIZE] = { PG_DISPLAY, T_CYCLE,  "Size", "", "small = like the info line, large = like this menu" },
+    [M_PERFRESET]= { PG_DISPLAY, T_ACTION, "Restart measurement", "", "The numbers cover the last 60 seconds of play, without menus and loading. This clears them" },
+    [H_PIC]      = { PG_DISPLAY, T_HEAD,   "Picture", "", "" },
+    [M_ANISO]    = { PG_DISPLAY, T_CYCLE,  "Anisotropic filter", "", "Sharper floors and walls at a flat angle. Limited by the graphics card, off = as in the game" },
+    [M_GAMMA]    = { PG_DISPLAY, T_SLIDER, "Brightness (gamma)", "", "Brightness of the game picture only, the monitor is left alone. 1.00 = off" },
     [H_WIN]      = { PG_DISPLAY, T_HEAD,   "Window (used from the next start of the game)", "", "" },
     [M_MON]      = { PG_DISPLAY, T_CYCLE,  "Monitor", "", "auto = main monitor. The game also renders on the graphics adapter of this monitor" },
     [M_RES]      = { PG_DISPLAY, T_CYCLE,  "Resolution", "", "auto = size of the monitor, willrock.ini = resolution set in the game's options" },
@@ -1872,6 +2426,15 @@ static const Item g_items[M_COUNT] = {
     [M_HUD6]     = { PG_HUD, T_SLIDER, "Power-up 3", "", HELP_SINGLE },
     [M_HUD7]     = { PG_HUD, T_SLIDER, "Boss bar", "", HELP_SINGLE },
     [M_HUDRESET] = { PG_HUD, T_ACTION, "Reset HUD", "", "Sizes, layout and margins back to default" },
+    [H_CROSS]    = { PG_CROSS, T_HEAD,   "Own crosshair", "", "" },
+    [M_CRSTYLE]  = { PG_CROSS, T_CYCLE,  "Style", "", "game = the crosshair of the game, all others are drawn by this mod" },
+    [M_CRSIZE]   = { PG_CROSS, T_SLIDER, "Size", "", "Length of the lines, radius of the circle, width of the dot; pixels at 1080 lines" },
+    [M_CRTHICK]  = { PG_CROSS, T_SLIDER, "Thickness", "", "Width of the lines, rounded so that they stay exactly in the middle; dot in the circle" },
+    [M_CRGAP]    = { PG_CROSS, T_SLIDER, "Gap", "", "Free space in the middle, only for the cross with gap" },
+    [M_CRCOL]    = { PG_CROSS, T_CYCLE,  "Color", "", "Color of the crosshair, its outline is always black" },
+    [M_CROPAC]   = { PG_CROSS, T_SLIDER, "Opacity", "", "100 % = solid, less = the picture shines through" },
+    [M_CROUT]    = { PG_CROSS, T_TOGGLE, "Outline", "", "Thin dark edge, keeps the crosshair visible in front of bright walls and the sky" },
+    [M_CRRESET]  = { PG_CROSS, T_ACTION, "Reset crosshair", "", "Back to the crosshair of the game, all values above back to default" },
     [H_SUB]      = { PG_SUB, T_HEAD,   "Subtitles and messages", "", "" },
     [M_SUB]      = { PG_SUB, T_SLIDER, "Size", "", "Text size of subtitles and messages in the game" },
     [M_SUBX]     = { PG_SUB, T_SLIDER, "Position X", "", "- = further left, + = further right" },
@@ -1882,6 +2445,14 @@ static const Item g_items[M_COUNT] = {
     [M_MFOVV]    = { PG_GMENU, T_SLIDER, "Vertical (V-FOV)", "", "auto = matches the H-FOV above, image undistorted" },
     [M_TXTMENU]  = { PG_GMENU, T_SLIDER, "Text size", "", "Text in the game's menus and on the loading screen" },
     [M_GMRESET]  = { PG_GMENU, T_ACTION, "Reset game menus", "", "Field of view as in game, normal text size" },
+    [H_PHOTO]    = { PG_PHOTO, T_HEAD,   "Free camera while the game stands still", "", "" },
+    [M_PHSTART]  = { PG_PHOTO, T_ACTION, "Start photo mode", "Shift+F12", "Only in a running single-player level. The keys are shown at the bottom of the screen" },
+    [M_PHWEAPON] = { PG_PHOTO, T_TOGGLE, "Hide weapon", "", "Weapon and legs are not drawn in photo mode" },
+    [M_PHHUD]    = { PG_PHOTO, T_TOGGLE, "Hide HUD", "", "Health, ammo and the like are not drawn in photo mode; messages are always hidden" },
+    [M_PHSPEED]  = { PG_PHOTO, T_SLIDER, "Move speed", "", "Speed of the camera. In photo mode Shift = 4 times faster, Ctrl = 4 times slower" },
+    [M_PHMOUSE]  = { PG_PHOTO, T_SLIDER, "Mouse speed", "", "Speed of looking around, finer by itself when zoomed in" },
+    [M_PHHELP]   = { PG_PHOTO, T_TOGGLE, "Key help", "", "Keys at the bottom of the screen, never part of the picture. In photo mode: key H" },
+    [M_PHRESET]  = { PG_PHOTO, T_ACTION, "Reset photo mode", "", "All values above back to default" },
     [H_OVL]      = { PG_SETUP, T_HEAD,   "Overlay", "", "" },
     [M_LANG]     = { PG_SETUP, T_CYCLE,  "Sprache / Language", "L", "Language of this menu and the info line" },
     [M_MENUSIZE] = { PG_SETUP, T_CYCLE,  "Menu size", "", "Size of this menu, auto = by screen size. Reduced if it does not fit" },
@@ -1905,6 +2476,14 @@ static const ItemDe g_itemsDe[M_COUNT] = {
     [H_FPS]      = { "Bildrate", NULL, NULL },
     [M_FPS]      = { "FPS-Limit", NULL, "Hoechste Bildrate, aus = unbegrenzt" },
     [M_FPSPRE]   = { "Vorgabe", NULL, "Uebliche Grenzen fuer die Bildrate" },
+    [H_PERF]     = { "Bildzeit-Anzeige", NULL, NULL },
+    [M_PERF]     = { "Anzeigen", "Strg+F12", "FPS, Mittel, 1% low (Mittel der langsamsten 1 % aller Bilder), 0.1% low, laengstes Bild" },
+    [M_PERFPOS]  = { NULL, NULL, "Ecke des Bildschirms" },
+    [M_PERFSIZE] = { "Groesse", NULL, "klein = wie die Info-Zeile, gross = wie dieses Menue" },
+    [M_PERFRESET]= { "Messung neu starten", NULL, "Die Zahlen gelten fuer die letzten 60 s im Spiel, ohne Menues und Laden. Hier loeschen" },
+    [H_PIC]      = { "Bild", NULL, NULL },
+    [M_ANISO]    = { "Anisotroper Filter", NULL, "Schaerfere Boeden und Waende bei flachem Blick. Grenze: Grafikkarte, aus = wie im Spiel" },
+    [M_GAMMA]    = { "Helligkeit (Gamma)", NULL, "Helligkeit nur im Spielbild, der Monitor bleibt unveraendert. 1.00 = aus" },
     [H_WIN]      = { "Fenster (gilt ab dem naechsten Spielstart)", NULL, NULL },
     [M_MON]      = { NULL, NULL, "auto = Hauptmonitor. Das Spiel nutzt auch den Grafikadapter dieses Monitors" },
     [M_RES]      = { "Aufloesung", NULL, "auto = Groesse des Monitors, willrock.ini = Aufloesung aus den Spieloptionen" },
@@ -1926,6 +2505,15 @@ static const ItemDe g_itemsDe[M_COUNT] = {
     [M_HUD6]     = { "Power-up 3", NULL, HELP_SINGLE_DE },
     [M_HUD7]     = { "Boss-Leiste", NULL, HELP_SINGLE_DE },
     [M_HUDRESET] = { "HUD zuruecksetzen", NULL, "Groessen, Anordnung und Abstaende zurueck auf Standard" },
+    [H_CROSS]    = { "Eigenes Fadenkreuz", NULL, NULL },
+    [M_CRSTYLE]  = { "Form", NULL, "Spiel = Fadenkreuz des Spiels, alle anderen zeichnet dieser Mod" },
+    [M_CRSIZE]   = { "Groesse", NULL, "Laenge der Striche, Radius des Kreises, Breite des Punkts; Pixel bei 1080 Zeilen" },
+    [M_CRTHICK]  = { "Dicke", NULL, "Breite der Striche, gerundet, damit sie genau in der Mitte bleiben; Punkt im Kreis" },
+    [M_CRGAP]    = { "Luecke", NULL, "Freier Platz in der Mitte, nur beim Kreuz mit Luecke" },
+    [M_CRCOL]    = { "Farbe", NULL, "Farbe des Fadenkreuzes, sein Rand ist immer schwarz" },
+    [M_CROPAC]   = { "Deckkraft", NULL, "100 % = deckend, weniger = das Bild scheint durch" },
+    [M_CROUT]    = { "Dunkler Rand", NULL, "Duenner dunkler Rand, damit das Fadenkreuz vor hellen Waenden und Himmel sichtbar bleibt" },
+    [M_CRRESET]  = { "Fadenkreuz zuruecksetzen", NULL, "Zurueck zum Fadenkreuz des Spiels, alle Werte oben zurueck auf Standard" },
     [H_SUB]      = { "Untertitel und Meldungen", NULL, NULL },
     [M_SUB]      = { "Groesse", NULL, "Schriftgroesse von Untertiteln und Meldungen im Spiel" },
     [M_SUBX]     = { NULL, NULL, "- = weiter links, + = weiter rechts" },
@@ -1936,6 +2524,14 @@ static const ItemDe g_itemsDe[M_COUNT] = {
     [M_MFOVV]    = { "Vertikal (V-FOV)", NULL, "auto = passend zum H-FOV darueber, Bild unverzerrt" },
     [M_TXTMENU]  = { "Schriftgroesse", NULL, "Schrift in den Menues des Spiels und im Ladebildschirm" },
     [M_GMRESET]  = { "Spielmenues zuruecksetzen", NULL, "Sichtfeld wie im Spiel, normale Schriftgroesse" },
+    [H_PHOTO]    = { "Freie Kamera, das Spiel steht still", NULL, NULL },
+    [M_PHSTART]  = { "Fotomodus starten", NULL, "Nur in einem laufenden Einzelspieler-Level. Die Tasten stehen dann unten im Bild" },
+    [M_PHWEAPON] = { "Waffe ausblenden", NULL, "Waffe und Beine werden im Fotomodus nicht gezeichnet" },
+    [M_PHHUD]    = { "HUD ausblenden", NULL, "Leben, Munition usw. werden im Fotomodus nicht gezeichnet; Meldungen sind immer aus" },
+    [M_PHSPEED]  = { "Tempo der Kamera", NULL, "Geschwindigkeit der Kamera. Im Fotomodus Shift = 4-mal schneller, Strg = 4-mal langsamer" },
+    [M_PHMOUSE]  = { "Tempo der Maus", NULL, "Geschwindigkeit beim Umsehen, bei Zoom von selbst feiner" },
+    [M_PHHELP]   = { "Tastenhilfe", NULL, "Tasten unten im Bild, nie auf dem Foto. Im Fotomodus: Taste H" },
+    [M_PHRESET]  = { "Fotomodus zuruecksetzen", NULL, "Alle Werte oben zurueck auf Standard" },
     [M_LANG]     = { NULL, NULL, "Sprache dieses Menues und der Info-Zeile" },
     [M_MENUSIZE] = { "Menuegroesse", NULL, "Groesse dieses Menues, auto = nach Bildgroesse. Wird bei Platzmangel verkleinert" },
     [M_INFO]     = { "Info-Zeile", NULL, "Bildrate, Grafikspeicher und Sichtfeld oben links im Bild" },
@@ -1947,17 +2543,17 @@ static const char* itemName(int id) { return g_lang && g_itemsDe[id].name ? g_it
 static const char* itemKey(int id)  { return g_lang && g_itemsDe[id].key  ? g_itemsDe[id].key  : g_items[id].key; }
 static const char* itemHelp(int id) { return g_lang && g_itemsDe[id].help ? g_itemsDe[id].help : g_items[id].help; }
 /* overview on the settings page: name, value; NULL name = heading */
-#define NKEYHELP 10
+#define NKEYHELP 12
 static const char* const g_keyHelp[2][NKEYHELP][2] = { {
     { NULL, "Keys in the game" },
     { "This menu", "F6" }, { "H-FOV", "Ins = -    Home = +    Del = auto" }, { "V-FOV", "the same with Shift" },
-    { "H-FOV and V-FOV", "the same with Ctrl" }, { "FPS limit", "Num/ = next preset" }, { "Info line", "F12" },
+    { "H-FOV and V-FOV", "the same with Ctrl" }, { "FPS limit", "Num/ = next preset" }, { "Info line", "F12" }, { "Frame time display", "Ctrl+F12" }, { "Photo mode", "Shift+F12" },
     { NULL, "Mouse in this menu" },
     { "Name of a line", "click = + or switch, right click = -" }, { "Slider bar", "click or drag, right click = default" }
 }, {
     { NULL, "Tasten im Spiel" },
     { "Dieses Menue", "F6" }, { "H-FOV", "Einfg = -    Pos1 = +    Entf = auto" }, { "V-FOV", "dasselbe mit Shift" },
-    { "H-FOV und V-FOV", "dasselbe mit Strg" }, { "FPS-Limit", "Num/ = naechste Vorgabe" }, { "Info-Zeile", "F12" },
+    { "H-FOV und V-FOV", "dasselbe mit Strg" }, { "FPS-Limit", "Num/ = naechste Vorgabe" }, { "Info-Zeile", "F12" }, { "Bildzeit-Anzeige", "Strg+F12" }, { "Fotomodus", "Shift+F12" },
     { NULL, "Maus in diesem Menue" },
     { "Name einer Zeile", "Klick = + oder umschalten, Rechtsklick = -" }, { "Reglerbalken", "klicken oder ziehen, Rechtsklick = Standard" }
 } };
@@ -1977,6 +2573,7 @@ static MLine g_ln[MAXL + 1];                      /* last one = scratch when ful
 static int   g_nl, g_nLinesDrawn, g_rowC, g_rowH = 19, g_barX0, g_barX1, g_drag = -1;
 static int   g_page, g_pageSel[NPAGE], g_sel;     /* selected line (item id); every page remembers its own */
 static int   g_selX, g_selY;                      /* cursor position at the last selection by mouse */
+static int   g_prevRow;                           /* crosshair page: first row of the preview, 0 = none */
 static float g_dragRatio = 1.0f;
 static float g_bothStep = 2.0f;
 
@@ -1992,6 +2589,13 @@ static int sliderDef(int id, SliderDef* d) {
     else if (id == M_FPS) { d->mn = 0; d->mx = 240; }
     else if (id == M_HUDX || id == M_HUDY) { d->mn = -20; d->mx = 300; }
     else if (id == M_SUBX || id == M_SUBY) { d->mn = -300; d->mx = 300; d->step = 5; }
+    else if (id == M_GAMMA) { d->mn = 0.5f; d->mx = 2.4f; d->inv = 20; d->step = 0.05f; }
+    else if (id == M_CRSIZE) { d->mn = 2; d->mx = 60; }
+    else if (id == M_CRTHICK) { d->mn = 1; d->mx = 10; }
+    else if (id == M_CRGAP) { d->mn = 0; d->mx = 30; }
+    else if (id == M_CROPAC) { d->mn = 10; d->mx = 100; d->step = 5; }
+    else if (id == M_PHSPEED) { d->mn = 1; d->mx = 30; }
+    else if (id == M_PHMOUSE) { d->mn = 0.2f; d->mx = 3; d->inv = 10; d->step = 0.1f; }
     else if (id == M_HUDALL || id == M_SUB || id == M_TXTMENU || (id >= M_HUD0 && id <= M_HUD7)) { d->mn = 0.5f; d->mx = 3; d->inv = 20; d->step = 0.05f; }
     else return 0;
     return 1;
@@ -2013,6 +2617,13 @@ static float sliderGet(int id) {
     case M_SUBX:    return g_txtSubX;
     case M_SUBY:    return g_txtSubY;
     case M_TXTMENU: return g_txtMenu;
+    case M_GAMMA:   return g_gamma;
+    case M_CRSIZE:  return g_crSize;
+    case M_CRTHICK: return g_crThick;
+    case M_CRGAP:   return g_crGap;
+    case M_CROPAC:  return g_crOpac;
+    case M_PHSPEED: return g_phSpeed;
+    case M_PHMOUSE: return g_phMouse;
     }
     return 0;
 }
@@ -2061,6 +2672,13 @@ static void sliderSet(int id, float v, int start) {
     case M_SUBX:    g_txtSubX = v; txtSave(); break;
     case M_SUBY:    g_txtSubY = v; txtSave(); break;
     case M_TXTMENU: g_txtMenu = v; txtSave(); break;
+    case M_GAMMA:   g_gamma = v; g_gamFail = g_gamBad = 0; picSave(); break;       /* switched off after errors: a new value tries again */
+    case M_CRSIZE:  g_crSize = v; crossSave(); break;
+    case M_CRTHICK: g_crThick = v; crossSave(); break;
+    case M_CRGAP:   g_crGap = v; crossSave(); break;
+    case M_CROPAC:  g_crOpac = v; crossSave(); break;
+    case M_PHSPEED: g_phSpeed = v; photoSave(); break;
+    case M_PHMOUSE: g_phMouse = v; photoSave(); break;
     }
 }
 static void sliderFromCursor(int id, int start) {
@@ -2101,13 +2719,18 @@ static int nextMonIdx(void) {                               /* monitor "auto"/"g
 }
 
 static int itemOn(int id) {
-    return id == M_FOVLINK ? g_fovLink : id == M_BORDER ? g_nextBorder : id == M_HORPLUS ? g_nextHorPlus : id == M_HUDSEP ? g_hudAdv : id == M_INFO ? g_vram : 0;
+    return id == M_FOVLINK ? g_fovLink : id == M_BORDER ? g_nextBorder : id == M_HORPLUS ? g_nextHorPlus : id == M_HUDSEP ? g_hudAdv : id == M_CROUT ? g_crOutline
+         : id == M_PHWEAPON ? g_phWeapon : id == M_PHHUD ? g_phHud : id == M_PHHELP ? g_phHelp : id == M_INFO ? g_vram : 0;
 }
 static void itemToggle(int id) {
     if (id == M_FOVLINK) { g_fovLink ^= 1; WritePrivateProfileStringA("Graphics", "FOVLink", g_fovLink ? "1" : "0", g_iniPath); }
     else if (id == M_BORDER) { g_nextBorder ^= 1; winSave(id); }
     else if (id == M_HORPLUS) { g_nextHorPlus ^= 1; winSave(id); }
     else if (id == M_HUDSEP) hudSeparate(!g_hudAdv);
+    else if (id == M_CROUT) { g_crOutline ^= 1; crossSave(); }
+    else if (id == M_PHWEAPON) { g_phWeapon ^= 1; photoSave(); }
+    else if (id == M_PHHUD) { g_phHud ^= 1; photoSave(); }
+    else if (id == M_PHHELP) { g_phHelp ^= 1; photoSave(); }
     else if (id == M_INFO) infoToggle();
 }
 /* lines with a value: one step up or down */
@@ -2134,6 +2757,16 @@ static void itemStep(int id, int dir) {
         if (g_nextMon > g_nMon) g_nextMon = lo;
         if (g_nextMon < lo) g_nextMon = g_nMon;
         winSave(id); break; }
+    case M_ANISO: {                                          /* only what the graphics card can do */
+        int n = NANISO;
+        if (g_anisoMax == 1) break;
+        while (n > 1 && g_anisoMax && g_anisoSteps[n - 1] > g_anisoMax) n--;
+        g_aniso = (anisoIdx() + dir + n) % n; picSave(); break; }
+    case M_CRSTYLE: g_cross = (g_cross + dir + NCROSS) % NCROSS; crossSave(); break;
+    case M_CRCOL:  g_crCol = (g_crCol + dir + NCRCOL) % NCRCOL; crossSave(); break;
+    case M_PERF:   g_perf = (g_perf + dir + NPERF) % NPERF; perfSave(); break;
+    case M_PERFPOS: g_perfPos = (g_perfPos + dir + 4) % 4; perfSave(); break;
+    case M_PERFSIZE: g_perfBig ^= 1; perfSave(); break;
     case M_LANG: langToggle(); break;
     case M_MENUSIZE: {
         char v[16];
@@ -2153,19 +2786,35 @@ static void itemDefault(int id) {
     case M_FPS: case M_FPSPRE: g_fpsLim = 0; fpsSave(); break;
     case M_MFOVH:   g_fovMH = 0; fovApply(); break;
     case M_MFOVV:   g_fovMV = 0; fovApply(); break;
-    case M_HUDALL: case M_SUB: case M_TXTMENU: sliderSet(id, 1.0f, 1); break;
+    case M_HUDALL: case M_SUB: case M_TXTMENU: case M_GAMMA: case M_PHMOUSE: sliderSet(id, 1.0f, 1); break;
+    case M_PHSPEED: sliderSet(id, 6, 1); break;
     case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: sliderSet(id, 0.0f, 1); break;
     case M_HUDLAY:  g_hudLayout = 0; hudSaveLayout(); break;
     case M_MON:     g_nextMon = 0; winSave(id); break;
     case M_RES:     g_nextRes = 0; winSave(id); break;
+    case M_ANISO:   g_aniso = NANISO - 1; picSave(); break;
+    case M_CRSTYLE: g_cross = CR_GAME; crossSave(); break;
+    case M_CRSIZE:  sliderSet(id, 12, 1); break;
+    case M_CRTHICK: sliderSet(id, 2, 1); break;
+    case M_CRGAP:   sliderSet(id, 5, 1); break;
+    case M_CRCOL:   g_crCol = 0; crossSave(); break;
+    case M_CROPAC:  sliderSet(id, 100, 1); break;
+    case M_PERF:    g_perf = PF_OFF; perfSave(); break;
+    case M_PERFPOS: g_perfPos = 1; perfSave(); break;
+    case M_PERFSIZE: g_perfBig = 0; perfSave(); break;
+    case M_PERFRESET: perfReset(); break;
     case M_LANG:    if (g_lang) langToggle(); break;
     case M_MENUSIZE: while (g_menuSize && n++ < NMENUSIZE) itemStep(id, -1); break;
     case M_FOVLINK: case M_HUDSEP: if (itemOn(id)) itemToggle(id); break;
-    case M_BORDER: case M_HORPLUS: case M_INFO: if (!itemOn(id)) itemToggle(id); break;
+    case M_BORDER: case M_HORPLUS: case M_INFO: case M_CROUT: case M_PHWEAPON: case M_PHHUD: case M_PHHELP: if (!itemOn(id)) itemToggle(id); break;
     case M_HUDRESET:
         g_hudLayout = 0; g_hudMarginX = g_hudMarginY = 0; hudSeparate(0); hudSetAll(1.0f); break;
+    case M_CRRESET:
+        g_cross = CR_GAME; g_crSize = 12; g_crThick = 2; g_crGap = 5; g_crOpac = 100; g_crCol = 0; g_crOutline = 1; crossSave(); break;
     case M_SHOT:     g_shotReq = 1; break;
     case M_SHOTGAME: g_shotReq = 2; break;
+    case M_PHSTART:  photoStart(); break;
+    case M_PHRESET:  g_phWeapon = g_phHud = g_phHelp = 1; g_phSpeed = 6; g_phMouse = 1; photoSave(); break;
     case M_SUBRESET: g_txtSub = 1.0f; g_txtSubX = g_txtSubY = 0.0f; txtSave(); break;
     case M_GMRESET:  g_fovMH = g_fovMV = 0; fovApply(); g_txtMenu = 1.0f; txtSave(); break;
     }
@@ -2185,12 +2834,24 @@ static int itemChanged(int id) {
     case M_MFOVH:  return g_fovMH > 1.0f;
     case M_MFOVV:  return g_fovMV > 1.0f;
     case M_FPS: case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: return sliderGet(id) != 0.0f;
-    case M_HUDALL: case M_SUB: case M_TXTMENU: return sliderGet(id) != 1.0f;
+    case M_HUDALL: case M_SUB: case M_TXTMENU: case M_PHMOUSE: return sliderGet(id) != 1.0f;
+    case M_GAMMA:  return gammaOn();
+    case M_ANISO:  return g_aniso != NANISO - 1;
+    case M_CRSTYLE: return g_cross != CR_GAME;
+    case M_CRSIZE: return g_crSize != 12.0f;
+    case M_CRTHICK: return g_crThick != 2.0f;
+    case M_CRGAP:  return g_crGap != 5.0f;
+    case M_CRCOL:  return g_crCol != 0;
+    case M_CROPAC: return g_crOpac != 100.0f;
+    case M_PHSPEED: return g_phSpeed != 6.0f;
     case M_FOVLINK: case M_HUDSEP: return itemOn(id);
-    case M_BORDER: case M_HORPLUS: case M_INFO: return !itemOn(id);
+    case M_BORDER: case M_HORPLUS: case M_INFO: case M_CROUT: case M_PHWEAPON: case M_PHHUD: case M_PHHELP: return !itemOn(id);
     case M_HUDLAY: return g_hudLayout != 0;
     case M_MON:    return g_nextMon != 0;
     case M_RES:    return g_nextRes != 0;
+    case M_PERF:   return g_perf != PF_OFF;
+    case M_PERFPOS: return g_perfPos != 1;
+    case M_PERFSIZE: return g_perfBig;
     case M_MENUSIZE: return g_menuSize != 0;
     }
     return 0;
@@ -2234,6 +2895,23 @@ static void itemValue(int id, char* o) {
         break;
     case M_HUDLAY: s_cpy(o, g_layoutName[g_lang][g_hudLayout]); break;
     case M_HUDX: case M_HUDY: case M_SUBX: case M_SUBY: if (v > 0.5f) s_cpy(o, "+"); catDec(o, (int)v); break;
+    case M_ANISO:
+        if (g_anisoMax == 1) s_cpy(o, TR("kann die Karte nicht", "not supported"));
+        else if (!anisoIdx()) s_cpy(o, TR("aus", "off"));
+        else { catDec(o, g_anisoSteps[anisoIdx()]); s_cat(o, "x"); }
+        break;
+    case M_GAMMA:
+        s_flt2(o, v);
+        if (g_gamFail) s_cat(o, TR("  (geht hier nicht)", "  (not available)")); else if (!gammaOn()) s_cat(o, TR(" (aus)", " (off)"));
+        break;
+    case M_CRSTYLE: s_cpy(o, g_crossName[g_lang][g_cross]); break;
+    case M_CRSIZE: case M_CRTHICK: case M_CRGAP: catDec(o, (int)(v + 0.5f)); s_cat(o, " px"); break;
+    case M_CRCOL: s_cpy(o, (g_lang ? g_crColDe : g_crColKey)[g_crCol]); break;
+    case M_CROPAC: catDec(o, (int)(v + 0.5f)); s_cat(o, " %"); break;
+    case M_PHSPEED: catDec(o, (int)(v + 0.5f)); s_cat(o, " m/s"); break;
+    case M_PERF: s_cpy(o, g_perfName[g_lang][g_perf]); break;
+    case M_PERFPOS: s_cpy(o, g_perfPosName[g_lang][g_perfPos]); break;
+    case M_PERFSIZE: s_cpy(o, g_perfBig ? TR("gross", "large") : TR("klein", "small")); break;
     case M_LANG: s_cpy(o, g_lang ? "Deutsch" : "English"); break;
     case M_MENUSIZE:
         if (g_menuSize) { catDec(o, g_menuSizes[g_menuSize]); s_cat(o, " %"); }
@@ -2364,7 +3042,7 @@ static void addItemLine(int id) {
     MLine* l;
     SliderDef d;
     if (it->type == T_HEAD) { headLine(itemName(id)); return; }
-    if (it->type == T_ACTION && it->page != PG_SETUP) g_rowC++;
+    if (it->type == T_ACTION && it->page != PG_SETUP && id != M_PHSTART && id != M_PERFRESET) g_rowC++;
     l = pageLine(C_WHITE, id);
     s_cpy(l->txt, itemName(id)); s_cpy(l->key, itemKey(id));
     itemValue(id, l->val);
@@ -2376,7 +3054,9 @@ static void addItemLine(int id) {
         if (l->frac < 0) l->frac = 0;
         if (l->frac > 1) l->frac = 1;
     }
-    if ((id >= M_HUD0 && id <= M_HUD7 && !g_hudAdv) || (id == M_HUDX && g_hudLayout == 2)) l->col = l->vcol = C_DIM;     /* no effect at present */
+    if ((id >= M_HUD0 && id <= M_HUD7 && !g_hudAdv) || (id == M_HUDX && g_hudLayout == 2)
+        || (id == M_ANISO && g_anisoMax == 1) || (id == M_GAMMA && g_gamFail) || (id > M_CRSTYLE && id <= M_CROUT && g_cross < CR_DOT)
+        || (id == M_CRGAP && g_cross != CR_GAP) || (id == M_CRTHICK && g_cross == CR_DOT)) l->col = l->vcol = C_DIM;     /* no effect at present */
 }
 static void stretchHint(float eh, float ev) {                    /* own V-FOV that does not match H */
     float h, v, u, d;
@@ -2405,6 +3085,8 @@ static void buildMenu(void) {
     g_rowC = 0;
     s_cpy(pageLine(C_YELLOW, ACT_NONE)->txt, g_pageName[g_lang][g_page]);
     for (i = 0; i < M_COUNT; i++) if (g_items[i].page == g_page) addItemLine(i);
+    g_prevRow = 0;
+    if (g_page == PG_CROSS && g_cross >= CR_DOT) { headLine(TR("Vorschau", "Preview")); g_prevRow = g_rowC; }
     if (g_page == PG_FOV) stretchHint(g_fovH, g_fovV);
     else if (g_page == PG_GMENU && menuFovOn()) stretchHint(g_fovMH, g_fovMV);
     else if (g_page == PG_DISPLAY) {
@@ -2490,6 +3172,15 @@ static void menuGeometry(const Panel* q) {
             bvQuad(xk - kw, yc - kh, xk + kw, yc + kh, dim ? 0xFF909090 : 0xFFFFFFFF);
         }
     }
+    if (g_prevRow) {                                             /* own crosshair in its real size on a dark and a bright field */
+        int y0 = q->body + g_prevRow * g_rowH + gap / 2, y1 = q->body + MENU_BODY * g_rowH - gap / 2, x0 = q->x0 + PG_COL * cw, w = (right - x0 - gap) / 2;
+        float f = (float)g_surfH / 1080.0f, half = (float)(y1 - y0 < w ? y1 - y0 : w) * 0.5f;
+        if (crExtent(f) > half) f *= half / crExtent(f);         /* does not fit: smaller */
+        for (i = 0; i < 2; i++, x0 += w + gap) {
+            bvQuad(x0, y0, x0 + w, y1, i ? 0xFFD0D8E0 : 0xFF283038);
+            crossGeometry((float)(x0 + w / 2), (float)((y0 + y1) / 2), f);
+        }
+    }
     g_bigText = 1;
     for (i = 0; i < g_nl; i++) for (k = 0; k < 3; k++) {
         int col = lineSeg(&g_ln[i], k, &s, &c);
@@ -2511,6 +3202,7 @@ static void cursorGeometry(void) {                               /* white arrow 
 
 /* ---------------- per-frame text of the info line ---------------- */
 static u32  g_fpsShown;
+static float g_frameMs;                                          /* average frame time that belongs to it */
 static void infoUpdate(void) {
     static u32 frame, fpsCount, qf[2], qLast[2];
     u32 info[8], q[2];
@@ -2522,7 +3214,7 @@ static void infoUpdate(void) {
     {
         double f = (double)qf[1] * 4294967296.0 + (double)qf[0];
         double dt = ((double)q[1] * 4294967296.0 + (double)q[0] - ((double)qLast[1] * 4294967296.0 + (double)qLast[0])) / f;
-        if (dt >= 0.5) { g_fpsShown = (u32)((double)fpsCount / dt + 0.5); fpsCount = 0; qLast[0] = q[0]; qLast[1] = q[1]; }
+        if (dt >= 0.5) { g_fpsShown = (u32)((double)fpsCount / dt + 0.5); g_frameMs = (float)(dt * 1000.0 / (double)fpsCount); fpsCount = 0; qLast[0] = q[0]; qLast[1] = q[1]; }
     }
     if ((frame++ % 15) && !g_ovRefresh) return;
     g_ovRefresh = 0;
@@ -2567,28 +3259,229 @@ static void infoDrawGdi(void* back) {
     o_Blt(back, dr, g_vramSurf, NULL, 0x1000000, NULL);
 }
 
-static void overlayFrame(void* back) {
+/* v0.34: the finished picture of the game before anything is shown on top: texture filter for the next frame, brightness, own crosshair */
+static int g_newDD;                                              /* a new primary surface was created */
+static void pictureFrame(void* back) {
+    static void* last;
     void* dev;
     u32 d[31];
     if (!g_dd || !o_CreateSurface || !o_Blt) return;
-    if (!g_diState) diHook();
     memset(d, 0, sizeof(d)); d[0] = 124;
-    if (((PFN_GetSurfDesc)(*(void***)back)[22])(back, d) == 0 && d[2] && d[3]) { g_surfH = (int)d[2]; g_surfW = (int)d[3]; }
+    if (((PFN_GetSurfDesc)(*(void***)back)[22])(back, d) != 0 || !d[2] || !d[3]) return;
+    g_surfH = (int)d[2]; g_surfW = (int)d[3];
+    crossHideGame(g_cross != CR_GAME || g_photo);
+    dev = gameDevice();
+    if (!dev || ((PFN_IsLost)(*(void***)back)[24])(back) != 0) return;
+    if (dev != last || g_newDD) {                                /* new Direct3D device (Alt+Tab, resolution): what failed on the old one is tried again */
+        last = dev; g_newDD = 0;
+        g_gamFail = g_gamBad = 0;
+        if (g_anisoMax < 2) { g_anisoMax = g_capsBad = 0; g_tssVt = NULL; }
+    }
+    if (filterTick(dev)) g_gamFail = g_gamBad = 0;
+    if (gammaOn() && !g_gamFail) gammaPass(dev, back, d);
+    if (g_cross >= CR_DOT && !g_photo && crossShown()) {
+        float x, y;
+        crossMiddle(&x, &y);
+        g_nbv = g_nqv = g_ncv = 0;
+        crossGeometry(x, y, (float)g_surfH / 1080.0f);
+        d3dFlush(dev);
+    }
+}
+
+/* photo mode: the keys in two lines at the bottom of the screen, menu font (at most MENU_COLS columns, like the menu panel) */
+static int photoHelpOn(void) { return g_photo && g_phHelpOn && g_shotReq != 1; }
+static void photoHelpGeometry(void) {
+    char t[2][128];
+    int i, n, w, cw = g_cwBig, rh = g_bigPx + g_bigPx / 8, pad = g_bigPx / 2, x, y = g_surfH - 2 * rh - 3 * pad;
+    s_cpy(t[0], TR("WASD = bewegen  |  Leer/C = hoch/runter  |  Shift/Strg = schnell/langsam  |  Maus = Blick",
+                   "WASD = move  |  Space/C = up/down  |  Shift/Ctrl = fast/slow  |  Mouse = look  |  Q/E = tilt"));
+    s_cpy(t[1], TR("Q/E = neigen  |  Rad = Zoom (", "Wheel = zoom (H-FOV ")); catDeg(t[1], g_ph.fov, ")");
+    s_cat(t[1], TR("  |  R = Start  |  F9 = Bild  |  H = Hilfe  |  Esc = Ende", "  |  R = start view  |  F9 = picture  |  H = hide this  |  Esc = end"));
+    n = s_len(t[0]) > s_len(t[1]) ? s_len(t[0]) : s_len(t[1]);
+    w = n * cw; x = (g_surfW - w) / 2;
+    if (x < 0) x = 0;
+    bvQuad(x - pad, y - pad, x + w + pad, y + 2 * rh + pad, 0xC0101010);
+    g_bigText = 1;
+    for (i = 0; i < 2; i++) qTextS((float)(x + (n - s_len(t[i])) * cw / 2), (float)(y + i * rh), t[i], C_LIGHT);
+    g_bigText = 0;
+}
+
+/* ---------------- frame time display (v0.35) ----------------
+   perfTick measures once per frame, right before the picture goes to the screen (after the FPS limit). Two stores:
+   - graph: one column per PF_COLMS milliseconds with the shortest and longest frame time in it, so no spike gets lost
+   - statistics: the last 60 s of play, as a list plus a histogram in steps of 0.01 ms. Menus, loading screens, photo mode,
+     a window in the background and the first second after them do not count */
+#define PF_COLS  1024
+#define PF_COLMS 25.0f
+#define PF_RING  65535                     /* fits the u16 counters of the histogram */
+#define PF_BINS  100001                    /* 0..1000 ms */
+#define PF_SPAN  6000000u                  /* 60 s */
+static float g_pfLo[PF_COLS], g_pfHi[PF_COLS];                  /* hi 0 = nothing measured */
+static int   g_pfCol;                                           /* column being filled */
+static float g_pfColT;
+static u32   g_pfRing[PF_RING], g_pfPos, g_pfN, g_pfSum;
+static u16   g_pfHist[PF_BINS];
+static float g_pfAvg, g_pfLow1, g_pfLow01, g_pfMax;             /* FPS, FPS, FPS, ms; 0 = not enough frames yet */
+static int   g_pfFresh;                                         /* 1 = values are up to date */
+
+static void perfReset(void) {
+    memset(g_pfHist, 0, sizeof(g_pfHist));
+    g_pfPos = g_pfN = g_pfSum = 0;
+    g_pfFresh = 0;
+}
+static void perfDrop(void) {                                    /* oldest frame leaves the statistics */
+    u32 o = g_pfRing[(g_pfPos + PF_RING - g_pfN) % PF_RING];
+    g_pfHist[o]--; g_pfSum -= o; g_pfN--;
+}
+static void perfCount(float ms) {
+    u32 v = (u32)(ms * 100.0f + 0.5f);
+    if (v < 1) v = 1;
+    if (v >= PF_BINS) v = PF_BINS - 1;
+    if (g_pfN >= PF_RING) perfDrop();
+    g_pfRing[g_pfPos] = v; g_pfPos = (g_pfPos + 1) % PF_RING;
+    g_pfHist[v]++; g_pfSum += v; g_pfN++;
+    while (g_pfSum > PF_SPAN && g_pfN > 1) perfDrop();
+}
+static void perfColumn(float ms) {
+    int i;
+    if (ms > 1000.0f) {                                         /* loading, Alt+Tab: a gap, no measurement */
+        for (i = 0; i < 4; i++) { g_pfCol = (g_pfCol + 1) % PF_COLS; g_pfLo[g_pfCol] = g_pfHi[g_pfCol] = 0; }
+        g_pfColT = 0;
+        return;
+    }
+    if (g_pfHi[g_pfCol] <= 0.0f) g_pfLo[g_pfCol] = g_pfHi[g_pfCol] = ms;
+    else { if (ms < g_pfLo[g_pfCol]) g_pfLo[g_pfCol] = ms; if (ms > g_pfHi[g_pfCol]) g_pfHi[g_pfCol] = ms; }
+    for (g_pfColT += ms; g_pfColT >= PF_COLMS; g_pfColT -= PF_COLMS) {      /* a long frame is as wide as it was long */
+        g_pfCol = (g_pfCol + 1) % PF_COLS;
+        g_pfLo[g_pfCol] = g_pfHi[g_pfCol] = g_pfColT - PF_COLMS >= PF_COLMS ? ms : 0.0f;
+    }
+}
+static int perfPlaying(void) {                                  /* level running and in front: loaded, not menu, loading, finished, level change, video, end */
+    return (*(volatile u32*)ADDR_APPSTATE & 0x00CE1008u) == 0x40000u && !g_photo && g_hwnd && GetForegroundWindow() == g_hwnd;
+}
+static void perfFrame(float ms, int playing) {
+    static float calm;
+    if (ms < 0.001f) return;
+    perfColumn(ms);
+    if (!playing || ms > 1000.0f) { calm = 0; return; }
+    if (calm < 1000.0f) { calm += ms; return; }
+    perfCount(ms);
+}
+static void perfTick(void) {
+    static double freq, last;
+    double now = qpcNowD();
+    if (freq <= 0) { u32 li[2]; QueryPerformanceFrequency(li); freq = (double)li[1] * 4294967296.0 + (double)li[0]; }
+    if (last > 0 && freq > 0) perfFrame((float)((now - last) * 1000.0 / freq), perfPlaying());
+    last = now;
+}
+/* average FPS of the slowest part of all frames (1/div); 0 = too few frames for that */
+static float perfLow(u32 div) {
+    u32 want = g_pfN / div, left = want, sum = 0;
+    int i;
+    if (!want) return 0;
+    for (i = PF_BINS - 1; i > 0 && left; i--) { u32 c = g_pfHist[i]; if (c > left) c = left; sum += c * (u32)i; left -= c; }
+    return sum ? (float)want * 100000.0f / (float)sum : 0;
+}
+static void perfStats(void) {                                   /* twice a second */
+    static u32 next;
+    u32 now = GetTickCount();
+    int i;
+    if (g_pfFresh && (int)(now - next) < 0) return;
+    g_pfFresh = 1; next = now + 500;
+    g_pfAvg = g_pfN && g_pfSum ? (float)g_pfN * 100000.0f / (float)g_pfSum : 0;
+    g_pfLow1 = perfLow(100); g_pfLow01 = perfLow(1000);
+    for (i = PF_BINS - 1; i > 0 && !g_pfHist[i]; i--) {}
+    g_pfMax = (float)i / 100.0f;
+}
+static int  perfOn(void) { return g_perf && !g_photo; }
+static int  perfCw(void) { return g_perfBig ? g_cwBig : g_cw; }
+static int  perfRh(void) { return g_perfBig ? g_bigPx + g_bigPx / 8 : 18; }
+static int  perfPad(void) { return g_perfBig ? g_bigPx / 2 : 8; }
+#define PF_CHARS 35
+static int  perfW(void) { return PF_CHARS * perfCw() + 2 * perfPad(); }
+static int  perfH(void) { return (g_perf == PF_GRAPH ? 7 : 3) * perfRh() + (g_perf == PF_GRAPH ? 3 : 2) * perfPad(); }
+static void perfText(int x, int y, const char* name, const char* val, int cols, u32 c) {       /* value right-aligned */
+    qTextS((float)x, (float)y, name, C_LIGHT);
+    qTextS((float)(x + (cols - s_len(val)) * perfCw()), (float)y, val, c);
+}
+static void perfNum(char* o, float v) { if (v > 0) s_dec(o, (int)(v + 0.5f)); else s_cpy(o, "-"); }
+static void perfMs(char* o, float v) { if (v > 0) { s_flt1(o, v); s_cat(o, " ms"); } else s_cpy(o, "-"); }
+static void perfGeometry(int infoShown) {
+    static const int tops[] = { 6, 10, 16, 20, 30, 40, 50, 60, 80, 100, 150, 200, 300, 500, 1200 };
+    int cw = perfCw(), rh = perfRh(), pad = perfPad(), w = perfW(), h = perfH(), x, y, i, k, gx, gy, gw, gh, top, th;
+    float mx = 0, ref;
+    char t[24];
+    perfStats();
+    x = g_perfPos & 1 ? g_surfW - 8 - w : 8;
+    y = g_perfPos & 2 ? g_surfH - 8 - h : g_perfPos == 0 && infoShown ? 56 : 8;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    bvQuad(x, y, x + w, y + h, 0xC0101010);
+    g_bigText = g_perfBig;
+    x += pad; y += pad;
+    perfNum(t, (float)g_fpsShown);  perfText(x, y, "FPS", t, 14, C_YELLOW);
+    perfMs(t, g_frameMs);           perfText(x + 17 * cw, y, TR("Bild", "Frame"), t, 18, C_YELLOW);
+    perfNum(t, g_pfAvg);            perfText(x, y + rh, TR("Mittel", "Average"), t, 14, C_WHITE);
+    perfMs(t, g_pfMax);             perfText(x + 17 * cw, y + rh, TR("Maximum", "Longest"), t, 18, C_WHITE);
+    perfNum(t, g_pfLow1);           perfText(x, y + 2 * rh, "1% low", t, 14, C_WHITE);
+    perfNum(t, g_pfLow01);          perfText(x + 17 * cw, y + 2 * rh, "0.1% low", t, 18, C_WHITE);
+    if (g_perf == PF_GRAPH) {
+        gx = x; gy = y + 3 * rh + pad; gw = PF_CHARS * cw; gh = 4 * rh;
+        if (gw > PF_COLS - 8) gw = PF_COLS - 8;
+        th = g_surfH / 1080; if (th < 1) th = 1;
+        for (i = 0; i < gw; i++) { float v = g_pfHi[(g_pfCol + PF_COLS - i) % PF_COLS]; if (v > mx) mx = v; }
+        ref = g_pfAvg > 0 ? 1000.0f / g_pfAvg : g_frameMs;       /* the usual frame time */
+        for (k = 0; k < 14 && ((float)tops[k] < mx * 1.05f || (float)tops[k] < ref * 1.4f); k++) {}
+        top = tops[k];
+        bvQuad(gx, gy, gx + gw, gy + gh, 0x90000000);
+        bvQuad(gx, gy, gx + gw, gy + 1, 0xFF405870);
+        bvQuad(gx, gy + gh / 2, gx + gw, gy + gh / 2 + 1, 0xFF405870);
+        bvQuad(gx, gy + gh - 1, gx + gw, gy + gh, 0xFF405870);
+        for (i = 0; i < gw; i++) {                               /* newest column on the right */
+            int c = (g_pfCol + PF_COLS - i) % PF_COLS, p = (c + PF_COLS - 1) % PF_COLS, y0, y1;
+            float nx = i ? g_pfHi[(c + 1) % PF_COLS] : 0;
+            float lo = g_pfLo[c], hi = g_pfHi[c];
+            u32 col = ref > 0 && hi > ref * 2.5f ? 0xFFFF5040 : ref > 0 && hi > ref * 1.5f ? 0xFFFFC030 : 0xFF50F050;
+            if (hi <= 0) continue;
+            if (g_pfHi[p] > 0 && g_pfHi[p] < lo) lo = g_pfHi[p];      /* the higher one reaches down to its neighbours: no gaps in the line */
+            if (nx > 0 && nx < lo) lo = nx;
+            y0 = gy + gh - 1 - (int)(hi * (float)(gh - 2) / (float)top + 0.5f);
+            y1 = gy + gh - 1 - (int)(lo * (float)(gh - 2) / (float)top + 0.5f) + th;
+            if (y0 < gy) y0 = gy;
+            if (y1 > gy + gh) y1 = gy + gh;
+            bvQuad(gx + gw - 1 - i, y0, gx + gw - i, y1, col);
+        }
+        t[0] = 0; catDec(t, top); s_cat(t, " ms");
+        qTextS((float)(gx + 3), (float)(gy + 1), t, C_GREY);
+        t[0] = 0; catDec(t, top / 2);
+        qTextS((float)(gx + 3), (float)(gy + gh / 2 + 1), t, C_GREY);
+    }
+    g_bigText = 0;
+}
+
+static void overlayFrame(void* back) {
+    void* dev;
+    int info, perf;
+    if (!g_dd || !o_CreateSurface || !o_Blt) return;
+    if (!g_diState) diHook();
     g_subBotPrev = g_subBotCur; g_subBotCur = 0.0f;
     if (g_lastMenu >= 0 && inMenu() != g_lastMenu && (menuFovOn() || g_lastMenu != inMenu())) fovRebuild();   /* v0.26: menu <-> game */      /* v0.25: subtitle block bottom of the frame just drawn */
     infoUpdate();
     shotTick();
     if (g_menu) menuInput();
     hudApply();
-    if (!g_vram && !g_menu && !noteOn()) return;
+    info = g_vram && !g_photo;                             /* photo mode: nothing but its own help */
+    perf = perfOn();
+    if (!info && !perf && !g_menu && !noteOn() && !photoHelpOn()) return;
     dev = gameDevice();
-    if (g_menu || !g_bigPx) g_bigWant = menuPx();
+    if (g_menu || g_photo || !g_bigPx) g_bigWant = menuPx();
     if (dev) buildFont();
     g_nbv = g_nqv = g_ncv = 0;
     if (dev && g_fontTex) {
         Panel q;
+        if (perf) { perfGeometry(info); perf = d3dFlush(dev); g_nbv = g_nqv = 0; }      /* on its own: the menu keeps the whole buffers and covers it */
         if (g_menu) { buildMenu(); layout(g_cwBig, g_bigPx + g_bigPx / 8, g_bigPx * 2 / 3, g_bigPx / 2, &q); }
-        if (g_vram) {
+        if (info) {
             int w1 = s_len(g_info1), w2 = s_len(g_info2), w = (w1 > w2 ? w1 : w2) * g_cw + 16;
             if (!g_menu || q.x >= 8 + w || q.y >= 8 + 2 * 18 + 6) {      /* small screen: the menu covers it (same text in its status line) */
                 addQuad(g_bv, &g_nbv, MAXBV, 8, 8, (float)(8 + w), 8 + 2 * 18 + 6, 0xC0101010);
@@ -2597,15 +3490,16 @@ static void overlayFrame(void* back) {
             }
         }
         if (!g_menu && noteOn()) {                             /* open menu: shown in its help line */
-            float y0 = g_vram ? 56.0f : 8.0f;
+            float y0 = (info ? 56.0f : 8.0f) + (perf && g_perfPos == 0 ? (float)(perfH() + 6) : 0.0f);
             addQuad(g_bv, &g_nbv, MAXBV, 8, y0, (float)(8 + s_len(g_note) * g_cw + 16), y0 + 24, 0xC0101010);
             qTextS(14, y0 + 3, g_note, g_noteBad ? C_ORANGE : C_GREEN);
         }
+        if (photoHelpOn()) photoHelpGeometry();
         if (g_menu) { menuGeometry(&q); cursorGeometry(); }
-        if (d3dFlush(dev)) { g_menuVis = g_menu; return; }
+        if ((perf && !g_nbv && !g_nqv) || d3dFlush(dev)) { g_menuVis = g_menu; return; }
     }
     g_menuVis = 0;                                         /* menu not on screen: mouse and keys stay with the game */
-    if (g_vram) infoDrawGdi(back);                        /* fallback */
+    if (info) infoDrawGdi(back);                          /* fallback */
 }
 
 /* ---------------- FPS limit (same method as the trainer up to v2.8) ----------------
@@ -2641,28 +3535,30 @@ static void fpsSave(void) {
     WritePrivateProfileStringA("Graphics", "FPSLimit", v, g_iniPath);
     g_ovRefresh = 1;
 }
-/* keys: F6 menu, F9 screenshot, F12 info line, Num/ FPS limit, Ins/Home/Del = H-FOV, with Shift = V-FOV, with Ctrl = both */
+/* keys: F6 menu, F9 screenshot, F12 info line, Ctrl+F12 frame time display, Shift+F12 photo mode, Num/ FPS limit, Ins/Home/Del = H-FOV, with Shift = V-FOV, with Ctrl = both.
+   Photo mode: only F9 (always the game picture only), Shift+F12 and its own keys (photoTick) */
 static void fovKeys(void) {
     static int prevF12, prevF6, prevF9, prevDiv, held[3];
     static const int vk[3] = { 0x2D /*Ins*/, 0x24 /*Home*/, 0x2E /*Del*/ };
     int focus = g_hwnd && GetForegroundWindow() == g_hwnd, i, d;
     int shift = (GetAsyncKeyState(0x10) & 0x8000) != 0, ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
     d = (GetAsyncKeyState(0x7B /*F12*/) & 0x8000) != 0;
-    if (d && !prevF12 && focus) infoToggle();
+    if (d && !prevF12 && focus) { if (shift) { if (g_photo) photoEnd("Shift+F12"); else photoStart(); } else if (g_photo) {} else if (ctrl) itemStep(M_PERF, 1); else infoToggle(); }
     prevF12 = d;
     d = (GetAsyncKeyState(0x75 /*F6*/) & 0x8000) != 0;
-    if (d && !prevF6 && focus) menuOpen(!g_menu);
+    if (d && !prevF6 && focus && !g_photo) menuOpen(!g_menu);
     prevF6 = d;
     d = (GetAsyncKeyState(0x78 /*F9*/) & 0x8000) != 0;
-    if (d && !prevF9 && focus && !keyDown(0x12)) g_shotReq = shift ? 2 : 1;      /* Alt+F9 belongs to the graphics driver's recorder */
+    if (d && !prevF9 && focus && !keyDown(0x12)) g_shotReq = shift || g_photo ? 2 : 1;      /* Alt+F9 belongs to the graphics driver's recorder */
     prevF9 = d;
     if (g_escHold) { if (keyDown(0x1B)) g_escHold = 3; else g_escHold--; }
-    if (g_menu && focus) navTick();
+    if (g_photo) photoTick(focus);
+    else if (g_menu && focus) navTick();
     d = (GetAsyncKeyState(0x6F) & 0x8000) != 0;                      /* Num/ steps through the FPS presets (was the trainer's key) */
-    if (d && !prevDiv && focus) itemStep(M_FPSPRE, 1);
+    if (d && !prevDiv && focus && !g_photo) itemStep(M_FPSPRE, 1);
     prevDiv = d;
     for (i = 0; i < 3; i++) {
-        d = focus && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+        d = focus && !g_photo && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
         if (!d) { held[i] = 0; continue; }
         if (i == 2 && g_menu && !shift && !ctrl) continue;                          /* open menu: Del = default of the selected line */
         held[i]++;
@@ -2692,8 +3588,9 @@ static HRESULT WINAPI h_BltFast(void* This, u32 x, u32 y, void* src, int* sr, u3
     HRESULT hr;
     if (This != g_primary || !src) return presentFast(This, x, y, src, sr, tr);
     fovKeys();
-    if (g_shotReq == 2) shotTake(src);                         /* nothing drawn on top yet */
-    overlayFrame(src); fpsLimit();
+    pictureFrame(src);
+    if (g_shotReq == 2) shotTake(src);                         /* game picture only: no menu, info line or trainer display yet */
+    overlayFrame(src); fpsLimit(); perfTick();
     hr = presentFast(This, x, y, src, sr, tr);                 /* the trainer draws in here (its hook lies below this one) */
     if (g_shotReq == 1) shotTake(src);
     return hr;
@@ -2737,6 +3634,7 @@ static HRESULT WINAPI h_CreateSurface(void* dd, void* desc, void** out, void* ou
         char t[160], n[16];
         g_primary = *out;
         g_dd = dd;
+        g_newDD = 1;
         s_cpy(t, "Primary "); s_hex(n, (u32)*out); s_cat(t, n); s_cat(t, " vtable "); s_hex(n, (u32)vt); s_cat(t, n);
         s_cat(t, " Blt before "); s_hex(n, (u32)vt[5]); s_cat(t, n);
         patchSlot(vt, 5, (void*)h_Blt, (void**)&o_Blt);
@@ -2967,6 +3865,200 @@ static int hookSetFov(void) {
     return 1;
 }
 
+/* ---------------- photo mode (v0.34) ----------------
+   The game is paused exactly like with its pause key (0x4AB57D..0x4AB61C): time mode 2, flag 0x4000, sounds held. It goes on
+   drawing the level, so its world render 0x51BA50 (scene, camera, flags; called for the main picture at 0x53E075, mirrors are
+   drawn from inside with copies of the same camera) gets our position, axes and FOV in the game's own camera, and every byte
+   is put back before anything else can read it. 0x4BF4E0 only hands a camera to Direct3D and runs several times per picture.
+   HUD, messages and cursor are drawn by the UI function 0x51A620 and nowhere else. Outside of the photo mode both only pass through. */
+#define FN_WORLD      0x0051BA50u          /* thiscall(scene, cam, flags), ret 8 */
+#define FN_UIDRAW     0x0051A620u          /* thiscall(ui) */
+#define FN_CAM_SETPOS 0x0056A440u          /* thiscall(cam, float pos[3]), ret 4: +0x30, normalizes the axes, view matrix at +0x40 */
+#define FN_TIMEMODE   0x00510D50u          /* fastcall(mode): 2 = pause key on, 3 = off */
+#define FN_SNDPAUSE   0x005118C0u          /* thiscall(sound, on, reason), ret 8; reason 1 = pause key */
+#define ADDR_SOUND_P  0x0098E830u
+#define ADDR_GAME_P   0x0098E850u          /* +0x28: 1 = single player */
+#define CAM_BYTES     0x1FC                /* own data of a camera; behind it are pointers to objects of its own */
+#define PH_TURN       (0.05f * DEG2RAD)    /* per mouse step */
+typedef u32  (__thiscall *PFN_World)(void* scene, u8* cam, u32 flags);
+typedef u32  (__thiscall *PFN_UiDraw)(void* ui);
+typedef void (__thiscall *PFN_SetPos)(void* cam, const float* pos);
+typedef void (__fastcall *PFN_TimeMode)(u32 mode);
+typedef void (__thiscall *PFN_SndPause)(void* sound, u32 on, u32 reason);
+static u8     g_wdTramp[16], g_uiTramp[16];
+static int    g_phHook;                    /* world render wrapped: photo mode available */
+static int    g_phPaused;                  /* the pause is ours */
+static double g_phLast, g_phFreq;
+
+static u8* ptrAt(u8* p, u32 ofs) {
+    if ((u32)p < 0x10000 || IsBadReadPtr(p + ofs, 4)) return NULL;
+    p = *(u8**)(p + ofs);
+    return (u32)p < 0x10000 ? NULL : p;
+}
+static u8* weaponNode(u8* owner) {         /* model of the weapon in the hand of a player or body, see 0x41F2E0 */
+    u8* list = ptrAt(owner, 0x1AF);
+    u32 i;
+    if (!list || IsBadReadPtr(owner + 0x1B3, 4) || (i = *(u32*)(owner + 0x1B3)) >= 64) return NULL;
+    return ptrAt(ptrAt(list, i * 4), 0xC0);
+}
+/* flags (+4, bit 0 = invisible) of weapon, legs and the weapon of the legs; what does not exist is left out */
+static int photoNodes(u32** fl) {
+    u8 *p = g_phPlayer, *body = ptrAt(p, 0x2DB), *n[3];
+    int i, k = 0;
+    n[0] = weaponNode(p); n[1] = ptrAt(body, 0xC0); n[2] = body ? weaponNode(body) : NULL;
+    for (i = 0; i < 3; i++) if (n[i] && !IsBadReadPtr(n[i] + 4, 4)) fl[k++] = (u32*)(n[i] + 4);
+    return k;
+}
+static u32 __thiscall h_World(void* scene, u8* cam, u32 flags) {
+    PFN_World world = (PFN_World)(void*)g_wdTramp;
+    u32 save[CAM_BYTES / 4], *fl[3], was[3], r;
+    float f43, real;
+    union { float f; u32 u; } k;
+    int i, n;
+    if (cam != g_phCam || !photoOn()) return world(scene, cam, flags);
+    memcpy(save, cam, CAM_BYTES);
+    f43 = *(float*)(cam + 0x14C); real = camRealH(cam);
+    n = g_phWeapon ? photoNodes(fl) : 0;
+    for (i = 0; i < n; i++) { was[i] = *fl[i] & 1; *fl[i] |= 1; }
+    for (i = 0; i < 9; i++) ((float*)cam)[i / 3 * 4 + i % 3] = g_ph.row[i];
+    *(float*)(cam + 0x154) = camAspect();                      /* V-FOV follows, undistorted */
+    k.f = g_ph.fov; k.u |= 1;                                  /* a value no other camera has: mirrors find their real FOV by it (projStub) */
+    ((PFN_SetFov)(void*)g_tramp)(cam, k.f);
+    pjRemember(cam, k.f, k.f);
+    ((PFN_SetPos)FN_CAM_SETPOS)(cam, g_ph.pos);
+    r = world(scene, cam, flags);
+    memcpy(cam, save, CAM_BYTES);
+    pjRemember(cam, f43, real);
+    while (n-- > 0) *fl[n] = (*fl[n] & ~1u) | was[n];
+    return r;
+}
+static u32 __thiscall h_UiDraw(void* ui) {
+    if (g_phHud && photoOn()) return 0;
+    return ((PFN_UiDraw)(void*)g_uiTramp)(ui);
+}
+static int codeIs(u32 addr, const u8* b, int n) {
+    int i;
+    if (IsBadReadPtr((void*)addr, (u32)n)) return 0;
+    for (i = 0; i < n; i++) if (((u8*)addr)[i] != b[i]) return 0;
+    return 1;
+}
+static void hook5(u32 addr, void* fn, u8* tramp) {             /* first 5 bytes = whole instructions without a relative part */
+    u8* f = (u8*)addr;
+    u32 old, i;
+    for (i = 0; i < 5; i++) tramp[i] = f[i];
+    tramp[5] = 0xE9; *(u32*)(tramp + 6) = (u32)(f + 5) - (u32)(tramp + 10);
+    VirtualProtect(tramp, 16, 0x40, &old);
+    VirtualProtect(f, 5, 0x40, &old);
+    f[0] = 0xE9; *(u32*)(f + 1) = (u32)fn - (u32)(f + 5);
+    VirtualProtect(f, 5, old, &old);
+}
+static void hookPhoto(void) {
+    static const u8 world[]  = { 0x83, 0xEC, 0x3C, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x0D, 0x28, 0x87, 0x97, 0x00 };
+    static const u8 uiDraw[] = { 0xA0, 0x24, 0xE8, 0x98, 0x00, 0x56, 0xA8, 0x01, 0x8B, 0xF1 };
+    static const u8 setPos[] = { 0x8B, 0x44, 0x24, 0x04, 0x81, 0xEC, 0x84, 0x00, 0x00, 0x00 };
+    static const u8 mode[]   = { 0x51, 0x56, 0x8B, 0xF1, 0x83, 0xFE, 0x01, 0xC7, 0x05 };
+    static const u8 snd[]    = { 0x53, 0x8B, 0xD9, 0x57, 0x8B, 0x83, 0xEC, 0x00, 0x00, 0x00 };
+    if (!g_fovHooked || !codeIs(FN_WORLD, world, sizeof(world)) || !codeIs(FN_CAM_SETPOS, setPos, sizeof(setPos))
+        || !codeIs(FN_TIMEMODE, mode, sizeof(mode)) || !codeIs(FN_SNDPAUSE, snd, sizeof(snd))) { logS("Photo mode: unexpected code - not available"); return; }
+    hook5(FN_WORLD, (void*)h_World, g_wdTramp);
+    g_phHook = 1;
+    if (codeIs(FN_UIDRAW, uiDraw, sizeof(uiDraw))) hook5(FN_UIDRAW, (void*)h_UiDraw, g_uiTramp);
+    else logS("Photo mode: unexpected UI code - the HUD is only hidden item by item");
+    logS("Photo mode: world render and UI draw wrapped (0x51BA50, 0x51A620)");
+}
+static void photoPause(int on) {                               /* same steps in the same order as the pause key */
+    volatile u32* st = (volatile u32*)ADDR_APPSTATE;
+    void* snd;
+    ((PFN_TimeMode)FN_TIMEMODE)(on ? 2 : 3);
+    if (on) *st |= 0x4000u; else *st &= ~0x4000u;
+    snd = *(void**)ADDR_SOUND_P;
+    if (snd) ((PFN_SndPause)FN_SNDPAUSE)(snd, on, 1);
+}
+static void photoStart(void) {
+    u8* game = ptrAt((u8*)ADDR_GAME_P, 0);
+    u32 q[2];
+    int i;
+    if (g_photo) return;
+    if (!g_phHook || g_diState != 1) { noteSet(TR("Fotomodus geht hier nicht, siehe wrgfx_log.txt", "Photo mode is not available, see wrgfx_log.txt"), 1); return; }
+    g_phPlayer = *(void**)ADDR_PLAYER_P; g_phCam = *(u8**)ADDR_CAMERA_P;
+    i = photoOk() && game && !IsBadReadPtr(game + 0x28, 4) && *(int*)(game + 0x28) == 1 && !IsBadReadPtr(g_phCam, CAM_BYTES);
+    if (i) {
+        for (i = 0; i < 9; i++) g_ph.row[i] = ((float*)g_phCam)[i / 3 * 4 + i % 3];
+        for (i = 0; i < 3; i++) g_ph.pos[i] = ((float*)g_phCam)[12 + i];
+        g_ph.fov = camRealH(g_phCam);
+        i = photoAngles(&g_ph) && g_ph.fov > 1.0f && g_ph.fov < 179.0f;
+    }
+    if (!i) { noteSet(TR("Fotomodus: nur in einem laufenden Einzelspieler-Level", "Photo mode: only in a running single-player level"), 1); return; }
+    g_ph0 = g_ph;
+    if (g_menu) menuOpen(0);
+    g_phMx = g_phMy = g_phMz = 0; g_phHelpOn = g_phHelp;
+    keyPressed(0x1B); keyPressed(0x52); keyPressed(0x48);      /* keys already held do not count */
+    QueryPerformanceFrequency(q); g_phFreq = (double)q[1] * 4294967296.0 + (double)q[0];
+    g_phLast = qpcNowD();
+    g_note[0] = 0;
+    g_phPaused = !(*(volatile u32*)ADDR_APPSTATE & 0x4000u);   /* already paused by the player: stays paused afterwards */
+    if (g_phPaused) photoPause(1);
+    g_photo = 1;
+    crossHideGame(1);
+    logS(g_phPaused ? "Photo mode: on" : "Photo mode: on (the game was already paused)");
+}
+static void photoEnd(const char* why) {
+    char t[96];
+    if (!g_photo) return;
+    g_photo = 0;
+    if (g_phPaused && (*(volatile u32*)ADDR_APPSTATE & 0x4000u)) { photoPause(0); g_phMsgT = qpcNowD() + 1.2 * g_phFreq; }      /* flag gone: the game has already gone on by itself */
+    g_phPaused = 0;
+    crossHideGame(g_cross != CR_GAME);
+    s_cpy(t, "Photo mode: off ("); s_cat(t, why); s_cat(t, ")"); logS(t);
+}
+/* once per frame: keys and mouse move our camera, the next picture is drawn with it */
+static void photoTick(int focus) {
+    PhotoCam* c = &g_ph;
+    double now = qpcNowD();
+    float dt = g_phFreq > 0.0 ? (float)((now - g_phLast) / g_phFreq) : 0.0f, slow, t, l, v[3];
+    int esc = keyPressed(0x1B), back = keyPressed(0x52 /*R*/), help = keyPressed(0x48 /*H*/), mx = g_phMx, my = g_phMy, i, f, r, u;
+    g_phLast = now; g_phMx = g_phMy = 0;
+    if (!(dt > 0.0f)) dt = 0.0f;
+    if (dt > 0.1f) dt = 0.1f;
+    if (!photoOk()) { photoEnd("the level is not running any more"); return; }
+    if (!(*(volatile u32*)ADDR_APPSTATE & 0x4000u)) { photoEnd("the game goes on by itself"); return; }        /* never without a picture and keys */
+    if (!focus) { g_phMz = 0; return; }
+    if (esc) { g_escHold = 3; photoEnd("Esc"); return; }        /* the game must not see this Esc */
+    if (help) g_phHelpOn ^= 1;
+    if (back) { g_ph = g_ph0; g_phMz = 0; return; }
+    for (; g_phMz >= 120 || g_phMz <= -120; g_phMz += g_phMz > 0 ? -120 : 120) {      /* wheel: same zoom factor per step at every FOV */
+        t = f_tan(c->fov * 0.5f * DEG2RAD);
+        c->fov = 2.0f * f_atan(g_phMz > 0 ? t / 1.1f : t * 1.1f) / DEG2RAD;
+        if (c->fov < 10.0f) c->fov = 10.0f;
+        if (c->fov > 150.0f) c->fov = 150.0f;
+    }
+    slow = keyDown(0x11) ? 0.25f : 1.0f;
+    r = keyDown(0x45 /*E*/) - keyDown(0x51 /*Q*/);
+    if (mx || my || r) {
+        float sr = f_sin(c->roll), cr = f_cos(c->roll);
+        t = f_tan(c->fov * 0.5f * DEG2RAD);
+        t = (t < 1.0f ? t : 1.0f) * g_phMouse * PH_TURN;       /* zoomed in: finer */
+        c->yaw -= ((float)mx * cr - (float)my * sr) * t * g_phSide;          /* as seen on the screen, also with a tilted camera */
+        c->pitch -= ((float)my * cr + (float)mx * sr) * t;
+        c->roll += (float)r * 45.0f * DEG2RAD * slow * dt;
+        if (c->pitch > 89.0f * DEG2RAD) c->pitch = 89.0f * DEG2RAD;
+        if (c->pitch < -89.0f * DEG2RAD) c->pitch = -89.0f * DEG2RAD;
+        while (c->yaw > 180.0f * DEG2RAD) c->yaw -= 360.0f * DEG2RAD;
+        while (c->yaw < -180.0f * DEG2RAD) c->yaw += 360.0f * DEG2RAD;
+        while (c->roll > 180.0f * DEG2RAD) c->roll -= 360.0f * DEG2RAD;
+        while (c->roll < -180.0f * DEG2RAD) c->roll += 360.0f * DEG2RAD;
+        photoRows(c);
+    }
+    f = (keyDown(0x57 /*W*/) || keyDown(0x26)) - (keyDown(0x53 /*S*/) || keyDown(0x28));
+    r = (keyDown(0x44 /*D*/) || keyDown(0x27)) - (keyDown(0x41 /*A*/) || keyDown(0x25));
+    u = keyDown(0x20) - keyDown(0x43 /*C*/);
+    for (l = 0, i = 0; i < 3; i++) { v[i] = c->row[6 + i] * (float)f + c->row[i] * (float)r + (i == 1 ? (float)u : 0.0f); l += v[i] * v[i]; }
+    if (l < 0.0001f) return;
+    t = g_phSpeed * slow * dt * (keyDown(0x10) ? 4.0f : 1.0f) / (l > 1.0f ? f_sqrt(l) : 1.0f);         /* two directions at once are not faster */
+    for (i = 0; i < 3; i++) c->pos[i] += v[i] * t;
+}
+int __cdecl wrgfx_photo(void) { return g_photo; }              /* export for the trainer: 1 = photo mode is running, then it draws nothing and ignores its keys */
+
 static void applyHorPlus(void) {
     float aspect;
     char t[128], n[24];
@@ -2974,6 +4066,7 @@ static void applyHorPlus(void) {
     if (g_fovHooked) hookProjection();
     hookFindChild();
     hookItemDraw();
+    hookPhoto();
     if (!g_fovHooked) { logS("Unexpected SetFov code - Hor+ and FOV sliders inactive"); return; }
     if (!g_horplus || g_gameW <= 0 || g_gameH <= 0) return;
     aspect = (float)g_gameH / (float)g_gameW;
@@ -3063,6 +4156,7 @@ static int loadRealDS(void) {
     return 1;
 }
 
+static int g_exeOk;                       /* the EXE we analysed: its addresses are valid */
 static void install(void) {
     char t[160], n[16];
     s_cpy(t, "Graphics Mod v" VERSION " loaded");
@@ -3070,6 +4164,7 @@ static void install(void) {
     /* only patch the 2003 EXE we analysed */
     if (IsBadReadPtr((void*)IAT_GETPROFSTR, 4) || IsBadReadPtr((void*)0x00632340, 12) ||
         !s_ieq((const char*)0x00632340, "VIDEO_SizeY")) { logS("Unknown WillRock.exe - graphics mod inactive"); return; }
+    g_exeOk = 1;
     readSettings();
     if (g_d3dimFix) preloadD3DIM();
     pickMonitor();
@@ -3101,7 +4196,8 @@ static void install(void) {
     o_SetWindowLongA = (PFN_SetWindowLongA)iatSwap(IAT_SETWINDOWLONG, (void*)h_SetWindowLongA);
     o_MoveWindow = (PFN_MoveWindow)iatSwap(IAT_MOVEWINDOW, (void*)h_MoveWindow);
     o_SetWindowPos = (PFN_SetWindowPos)iatSwap(IAT_SETWINDOWPOS, (void*)h_SetWindowPos);
-    if (!o_GetProfStr || !o_DDCreateEx || !o_CreateWindowExA || !o_SetWindowLongA || !o_MoveWindow || !o_SetWindowPos)
+    o_PeekMessageA = (PFN_PeekMessageA)iatSwap(IAT_PEEKMESSAGE, (void*)h_PeekMessageA);
+    if (!o_GetProfStr || !o_DDCreateEx || !o_CreateWindowExA || !o_SetWindowLongA || !o_MoveWindow || !o_SetWindowPos || !o_PeekMessageA)
         logS("Warning: not all import hooks were set");
     applyHorPlus();
 }
@@ -3114,7 +4210,11 @@ BOOL WINAPI DllMain(void* inst, u32 reason, void* res) {
         loadRealDS();
         AddVectoredExceptionHandler(1, (void*)vehLog);
         install();
-    } else if (reason == 0) logS(res ? "Process is exiting (DLL_PROCESS_DETACH)" : "Graphics mod unloaded");
+    } else if (reason == 0) {
+        g_photo = 0;                                     /* the game is not called any more, only its crosshair lock is given back */
+        if (g_exeOk) crossHideGame(0);
+        logS(res ? "Process is exiting (DLL_PROCESS_DETACH)" : "Graphics mod unloaded");
+    }
     return 1;
 }
 
@@ -3133,4 +4233,5 @@ GetDeviceID = fw_GetDeviceID @9
 DirectSoundFullDuplexCreate = fw_DirectSoundFullDuplexCreate @10
 DirectSoundCreate8 = fw_DirectSoundCreate8 @11
 DirectSoundCaptureCreate8 = fw_DirectSoundCaptureCreate8 @12
+wrgfx_photo @13
 */

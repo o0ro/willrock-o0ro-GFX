@@ -2,6 +2,17 @@
 
 v0.33 is the first public release. The versions before it were not published; they are listed here to show how the mod developed. The dates are build dates. Builds that were only made for diagnosis are left out.
 
+## v0.35 – 2026-12-25
+
+- Frame time display (Ctrl+F12): FPS, frame time, average, 1% low, 0.1% low, longest frame and a running graph; four corners, two sizes
+
+## v0.34 – 2026-12-25
+
+- Anisotropic texture filter 2x–16x, on by default (16x)
+- Brightness (gamma) of the game picture only; the monitor is left alone
+- Own crosshair with five shapes, adjustable size, color and opacity; the game's crosshair can be hidden
+- Photo mode (Shift+F12): the game stands still, free camera without weapon and HUD
+
 ## v0.33 – 2026-12-25
 
 First public release.

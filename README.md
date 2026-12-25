@@ -2,7 +2,7 @@
 
 # Will Rock Graphics Mod
 
-Graphics mod for **Will Rock** (2003, PC): widescreen without stretching, high resolutions, borderless window, FOV sliders, FPS limit, scalable HUD and PNG screenshots, all in a menu you open with **F6**. It is a single `dsound.dll` next to the game's EXE; no game files are changed.
+Graphics mod for **Will Rock** (2003, PC): widescreen without stretching, high resolutions, borderless window, FOV sliders, texture filter, FPS limit with frame time graph, scalable HUD, own crosshair, photo mode and PNG screenshots, all in a menu you open with **F6**. It is a single `dsound.dll` next to the game's EXE; no game files are changed.
 
 ## Contents
 
@@ -15,6 +15,14 @@ Graphics mod for **Will Rock** (2003, PC): widescreen without stretching, high r
 
 ![Widescreen scene with FOV 120 and a small HUD](screenshots/willrock_gfx_widescreen.jpg)
 
+**Photo mode (Shift+F12): free camera, without weapon and HUD**
+
+![Photo mode: view over a canyon](screenshots/willrock_gfx_photomode.jpg)
+
+**Frame time display (Ctrl+F12)**
+
+![FPS, average, 1% low, 0.1% low, longest frame and graph](screenshots/willrock_gfx_framegraph.png)
+
 **Menu (F6)**
 
 <p>
@@ -25,6 +33,8 @@ Graphics mod for **Will Rock** (2003, PC): widescreen without stretching, high r
 <img src="screenshots/willrock_gfx_menu_gamemenus.png" width="49%" alt="Menu: Game menus">
 <img src="screenshots/willrock_gfx_menu_settings.png" width="49%" alt="Menu: Settings">
 </p>
+
+Except for Display, these pictures show v0.33, before the categories Crosshair and Photo mode were added.
 
 **Pause menu with its own FOV (120)**
 
@@ -52,13 +62,18 @@ The game starts in the resolution of your main monitor, as a borderless window. 
 | Category | Functions |
 | --- | --- |
 | Field of view | Separate sliders for horizontal and vertical, presets (90, 100, 110, 120), link both, zoom in steps |
-| Display | FPS limit up to 240; monitor, resolution, borderless window, widescreen (Hor+: you see more at the sides instead of a stretched image) |
+| Display | FPS limit up to 240, frame time display, anisotropic filter 2x–16x, brightness (gamma) of the game picture; monitor, resolution, borderless window, widescreen (Hor+: you see more at the sides instead of a stretched image) |
 | HUD | Size of all elements or of each one, four layouts, distance to the screen edges |
+| Crosshair | Own crosshair instead of the game's: dot, cross, cross with gap, circle, circle + dot; size, thickness, gap, color, opacity, outline |
 | Subtitles | Size and position of subtitles and messages |
 | Game menus | Own field of view for the main and pause menu, text size |
+| Photo mode | Hide weapon and HUD, speed of camera and mouse, key help |
 | Settings | Language, menu size (automatic or 80–200 %), info line, screenshots |
 
 - **Above 2048 pixels:** the mod lifts the 2048 pixel limit of Direct3D 7 (in memory only), so the game renders in the full resolution of large monitors.
+- **Anisotropic filter:** floors and walls stay sharp at a flat angle. It is on by default (16x, or what the graphics card can do); the game itself never uses it.
+- **Frame time display:** FPS, frame time, average, 1% low, 0.1% low, longest frame and a running graph. The lows are the average of the slowest 1 % and 0.1 % of all frames. The numbers cover the last 60 seconds of play; menus, loading screens and photo mode do not count. Four corners, two sizes; off by default.
+- **Photo mode:** the game stands still and you fly the camera freely. Single player only, in a running level.
 - **Info line:** FPS, video memory and current field of view at the top left.<br>![Info line](screenshots/willrock_gfx_infoline.png)
 - **Screenshots:** PNG in full resolution, saved in the folder `screenshots` of the game.
 
@@ -70,10 +85,14 @@ The game starts in the resolution of your main monitor, as a borderless window. 
 | F9 | Screenshot as on screen, with menus and overlays |
 | Shift + F9 | Screenshot of the game picture only |
 | F12 | Info line on/off |
+| Ctrl + F12 | Frame time display: off, graph and numbers, numbers only |
+| Shift + F12 | Photo mode on/off |
 | Ins / Home / Del | Horizontal FOV − / + / default |
 | Shift + Ins / Home / Del | Vertical FOV − / + / auto |
 | Ctrl + Ins / Home / Del | Both together − / + / default |
 | Num / | Next FPS limit (off, 30, 60, 120, 144, 165, 240) |
+
+**In photo mode:** WASD = move, Space / C = up / down, Shift / Ctrl = fast / slow, mouse = look, Q / E = tilt, mouse wheel = zoom, R = back to the start view, H = key help, F9 = picture, Esc = end.
 
 ## Settings file
 
