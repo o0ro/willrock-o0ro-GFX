@@ -1,11 +1,34 @@
+![Will Rock Graphics Mod](screenshots/banner.jpg)
+
 # Will Rock Graphics Mod
 
 Graphics mod for **Will Rock** (2003, PC): widescreen without stretching, high resolutions, borderless window, FOV sliders, FPS limit, scalable HUD and PNG screenshots, all in a menu you open with **F6**. It is a single `dsound.dll` next to the game's EXE; no game files are changed.
 
 ## Contents
 
-- [Installation](#installation) · [Usage](#usage) · [Functions](#functions) · [Keys](#keys)
+- [Screenshots](#screenshots) · [Installation](#installation) · [Usage](#usage) · [Functions](#functions) · [Keys](#keys)
 - [Settings file](#settings-file) · [Compatibility](#compatibility) · [Build](#build) · [Changelog](#changelog) · [License](#license)
+
+## Screenshots
+
+**Widescreen, horizontal FOV 120, HUD at 60 % in the lower corners**
+
+![Widescreen scene with FOV 120 and a small HUD](screenshots/willrock_gfx_widescreen.jpg)
+
+**Menu (F6)**
+
+<p>
+<img src="screenshots/willrock_gfx_menu_fov.png" width="49%" alt="Menu: Field of view">
+<img src="screenshots/willrock_gfx_menu_display.png" width="49%" alt="Menu: Display">
+<img src="screenshots/willrock_gfx_menu_hud.png" width="49%" alt="Menu: HUD">
+<img src="screenshots/willrock_gfx_menu_subtitles.png" width="49%" alt="Menu: Subtitles">
+<img src="screenshots/willrock_gfx_menu_gamemenus.png" width="49%" alt="Menu: Game menus">
+<img src="screenshots/willrock_gfx_menu_settings.png" width="49%" alt="Menu: Settings">
+</p>
+
+**Pause menu with its own FOV (120)**
+
+<img src="screenshots/willrock_gfx_pausemenu.jpg" width="500" alt="Pause menu of the game with FOV 120">
 
 ## Installation
 
@@ -36,7 +59,7 @@ The game starts in the resolution of your main monitor, as a borderless window. 
 | Settings | Language, menu size (automatic or 80–200 %), info line, screenshots |
 
 - **Above 2048 pixels:** the mod lifts the 2048 pixel limit of Direct3D 7 (in memory only), so the game renders in the full resolution of large monitors.
-- **Info line:** FPS, video memory and current field of view at the top left.
+- **Info line:** FPS, video memory and current field of view at the top left.<br>![Info line](screenshots/willrock_gfx_infoline.png)
 - **Screenshots:** PNG in full resolution, saved in the folder `screenshots` of the game.
 
 ## Keys
